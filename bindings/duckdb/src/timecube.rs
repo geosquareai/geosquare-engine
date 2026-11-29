@@ -105,7 +105,7 @@ impl Grain {
     }
 
     /// Length of a period in seconds when fixed (day, hour); None for months and years.
-    fn fixed_seconds(&self) -> Option<i64> {
+    pub(crate) fn fixed_seconds(&self) -> Option<i64> {
         match self.kind {
             Kind::Day => Some(86_400),
             Kind::Hour => Some(3_600 * self.bucket.unwrap_or(1) as i64),

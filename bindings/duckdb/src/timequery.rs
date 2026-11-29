@@ -8,7 +8,7 @@
 //! when they cannot hold a period of the range.
 
 use crate::sql::{self, lit, Plan, Params, E};
-use crate::timecube::{next_label, nests, parse_label, rollup_sql, time_rule, Grain};
+use crate::timecube::{interval, label_at, next_label, nests, parse_label, rollup_sql, time_rule, Grain};
 use serde_json::Value as Json;
 
 /// The period type of a time cube manifest; None for cell_values datasets.
@@ -94,15 +94,23 @@ impl TimeQuery {
 const PARAMS: [&str; 5] = ["period", "period_from", "period_to", "time_rollup", "time_rule"];
 
 /// The time parameters of a read: `period` (one label, of the dataset's period type or
-/// coarser: '2026-02' is every day of February), `period_from` (inclusive) and `period_to`
-/// (exclusive), `time_rollup` ('year', 'month', 'day', 'hour:N' or 'all') and `time_rule`
-/// (one of sum, mean, min, max, or `{column: rule}`).
+/// coarser: '2026-02' is every day of February; 'all' for every period), `period_from`
+/// (inclusive) and `period_to` (exclusive), `time_rollup` ('year', 'month', 'day', 'hour:N'
+/// or 'all') and `time_rule` (one of sum, mean, min, max, or `{column: rule}`).
+///
+/// Without any period parameter and without `time_rollup`, a read of a time cube returns its
+/// latest period only (the period before the manifest's exclusive `period_end`), so the same
+/// query works on cell values and on a cube and gives one row per cell. `period := 'all'`
+/// returns the whole cube; `time_rollup` without a range rolls up the whole cube.
 ///
 /// `static_ok`: a dataset without periods ignores them (query_cell_datasets joins it to every
 /// period) instead of refusing them.
 pub fn parse(p: &Params, manifest: Option<&Json>, static_ok: bool) -> Result<Option<TimeQuery>, E> {
+    let all_periods = p.text("period").is_some_and(|l| l.eq_ignore_ascii_case("all"));
     let Some(grain) = grain_of(manifest)? else {
-        if let Some(k) = PARAMS.iter().find(|k| p.get(k).is_some()).filter(|_| !static_ok) {
+        // `period := 'all'` is valid on any dataset (internal whole-table reads use it).
+        let given = PARAMS.iter().find(|k| p.get(k).is_some() && !(**k == "period" && all_periods));
+        if let Some(k) = given.filter(|_| !static_ok) {
             return Err(format!("{k} is for time cubes (cell_time_values); this dataset has no periods").into());
         }
         return Ok(None);
@@ -121,6 +129,7 @@ pub fn parse(p: &Params, manifest: Option<&Json>, static_ok: bool) -> Result<Opt
         (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
             return Err("pass period, or period_from / period_to, not both".into())
         }
+        (Some(_), None, None) if all_periods => None,
         (Some(l), None, None) => {
             let g = check("period", &l)?;
             Some(PeriodRange {
@@ -163,7 +172,28 @@ pub fn parse(p: &Params, manifest: Option<&Json>, static_ok: bool) -> Result<Opt
     if rule.is_some() && rollup.is_none() {
         return Err("time_rule needs time_rollup".into());
     }
+    // Default: the latest period, when the read names no period and rolls nothing up.
+    let range = match range {
+        None if !all_periods && rollup.is_none() => latest_period(manifest, &grain)?,
+        r => r,
+    };
     Ok(Some(TimeQuery { grain, range, rollup, rule }))
+}
+
+/// The cube's latest period as a range `[latest, period_end)`: the period before the manifest's
+/// exclusive `period_end` (which the writer keeps at the period after the last one written).
+/// None (whole cube) when the manifest has no `period_end`.
+pub fn latest_period(manifest: Option<&Json>, grain: &Grain) -> Result<Option<PeriodRange>, E> {
+    let Some(end) = manifest.and_then(|m| m.get("period_end")).and_then(Json::as_str) else {
+        return Ok(None);
+    };
+    let (start, _) = interval(end, grain).map_err(|e| format!("manifest period_end: {e}"))?;
+    // The instant just before period_end, moved back to the start of its period (hour buckets
+    // must be aligned; years and months are truncated by the label itself).
+    let t = start - 1;
+    let t = grain.fixed_seconds().map_or(t, |s| t - t.rem_euclid(s));
+    let latest = label_at(t, grain);
+    Ok(Some(PeriodRange { from: Some(latest), to: Some(end.to_string()) }))
 }
 
 /// Keep the rows of the period range: `SELECT * FROM (plan) WHERE period ...`.
@@ -253,5 +283,16 @@ mod tests {
         assert!(r.overlaps_chunk("2026"));
         let d = PeriodRange { from: Some("2026-02-15".into()), to: None };
         assert!(d.overlaps_chunk("2026-02") && !d.overlaps_chunk("2026-01") && d.overlaps_chunk("2027"));
+    }
+
+    #[test]
+    fn latest_period_is_the_one_before_period_end() {
+        let m = |end: &str| serde_json::json!({"dataset_type": "cell_time_values", "period_end": end});
+        let latest = |end: &str, g: Grain| latest_period(Some(&m(end)), &g).unwrap().unwrap();
+        assert_eq!(latest("2025", Grain::new("year", None).unwrap()).from.as_deref(), Some("2024"));
+        assert_eq!(latest("2026-01", Grain::new("month", None).unwrap()).from.as_deref(), Some("2025-12"));
+        assert_eq!(latest("2024-03-01", Grain::new("day", None).unwrap()).from.as_deref(), Some("2024-02-29"));
+        assert_eq!(latest("2026-11-19T08", Grain::new("hour", Some(4)).unwrap()).from.as_deref(), Some("2026-11-19T04"));
+        assert!(latest_period(Some(&serde_json::json!({})), &Grain::new("year", None).unwrap()).unwrap().is_none());
     }
 }

@@ -215,7 +215,8 @@ joins, writes, snapshots, S3/HTTP, choosing a partition level):
 Creating and changing datasets (create, insert, update/upsert, delete, schema and partition
 changes, for every layout): [docs/write-guide.md](docs/write-guide.md).
 Time cubes (`cell_time_values`, one row per cell and period: `period_type`, `period`,
-`period_from` / `period_to`, `time_rollup`, file pruning by period):
+`period_from` / `period_to`, `time_rollup`, file pruning by period; a read without a period
+returns the latest period, `period := 'all'` the whole cube):
 [docs/time-cube.md](docs/time-cube.md).
 Ready-to-use wrappers for Node (`@duckdb/node-api`), the browser (DuckDB-Wasm) and Python,
 with one API (`summarize`, `cells`, `rollup`, `atPoints`, `featureCollection`, `stream`,

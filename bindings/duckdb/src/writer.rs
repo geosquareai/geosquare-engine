@@ -817,7 +817,8 @@ fn compact(
         // Taken from the dataset (period type, chunking) by inherit_time; the range is kept.
         time: None,
     };
-    let query = format!("SELECT * FROM read_cell_dataset({})", lit(&root));
+    // period := 'all': a time cube is compacted whole, not only its latest period.
+    let query = format!("SELECT * FROM read_cell_dataset({}, period := 'all')", lit(&root));
     write(&query, &root, &o)
 }
 

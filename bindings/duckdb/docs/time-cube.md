@@ -6,7 +6,7 @@ holds one row per cell and period instead of one row per cell: daily rainfall, h
 traffic, monthly night lights. Every SQL block below runs in `tests/test_docs_examples.py`;
 `/data/...` points at a temporary folder there.
 
-Contents: [periods](#periods) · [writing](#writing) · [reading](#reading-a-period-or-a-range) ·
+Contents: [periods](#periods) · [writing](#writing) · [reading](#reading-a-period-or-a-range) (latest by default) ·
 [roll-up in time](#roll-up-in-time) · [with space](#time-and-space-together) ·
 [several datasets](#several-datasets) · [changing](#append-upsert-compact) ·
 [checks](#checks-and-metadata) · [storage](#how-it-is-stored)
@@ -83,9 +83,18 @@ cube), periods outside the declared range, two rows for one cell and period, and
 
 ## Reading a period or a range
 
+Without a period parameter (and without `time_rollup`) a read returns the **latest period**
+only: one row per cell, so the same query works on cell values and on a cube. The latest
+period is the one before the manifest's exclusive `period_end`, which every append moves
+forward. `period := 'all'` returns the whole cube (and is accepted, and ignored, on datasets
+without periods). `time_rollup` without a range still rolls up the whole cube.
+
 ```sql
--- the whole cube: one row per cell and day
+-- the latest day only: one row per cell
 SELECT count(*), min(period), max(period) FROM read_cell_dataset('/data/rain_ice');
+
+-- the whole cube: one row per cell and day
+SELECT count(*), min(period), max(period) FROM read_cell_dataset('/data/rain_ice', period := 'all');
 
 -- one day, one month (a coarser label means every period inside it), a half-open range
 SELECT count(*) FROM read_cell_dataset('/data/rain_ice', period := '2026-02-03');

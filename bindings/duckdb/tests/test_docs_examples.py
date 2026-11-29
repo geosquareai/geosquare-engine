@@ -62,5 +62,6 @@ assert tc.execute("SELECT period_valid('2026-02-29', 'day'), period_valid('2026-
                   "period_relation('2026-11-19', 'day', '2026-11', 'month'), period_rollup('2026-11-19T05', 'hour:1', 'day')").fetchone() == (
     False, True, "contained", "2026-11-19")
 assert tc.execute(f"SELECT period_start, period_end FROM cell_dataset_info('{t}/rain_ice')").fetchone() == ("2026-01-01", "2026-04-04")
-assert tc.execute(f"SELECT count(*), count(DISTINCT period) FROM read_cell_dataset('{t}/rain_ice')").fetchone() == (11914 * 93, 93)
+assert tc.execute(f"SELECT count(*), count(DISTINCT period) FROM read_cell_dataset('{t}/rain_ice', period := 'all')").fetchone() == (11914 * 93, 93)
+assert tc.execute(f"SELECT count(*), min(period) FROM read_cell_dataset('{t}/rain_ice')").fetchone() == (11914, "2026-04-03")
 print(f"docs examples OK: {ran} statements in {len(docs)} documents ({skipped} blocks need S3/network)", dirs)
