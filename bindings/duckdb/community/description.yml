@@ -1,9 +1,3 @@
-# Draft for https://github.com/duckdb/community-extensions (extensions/geosquare_v2/description.yml).
-# Requirements before submitting (see community/README.md):
-#   - a PUBLIC repository whose root is this extension (extension-template-rs layout:
-#     Makefile including extension-ci-tools, Cargo crate at the root), with the
-#     geosquare-core crate vendored or published, since geosquare-engine is private;
-#   - `ref` pinned to a commit of that repository.
 extension:
   name: geosquare_v2
   description: GeoSquare V2 square-grid cells in SQL - point/polygon/line to cells, packed ids, topology, and cell datasets on Parquet and Iceberg
@@ -11,13 +5,14 @@ extension:
   language: Rust
   build: cargo
   license: Apache-2.0
-  excluded_platforms: "wasm_mvp;wasm_threads;windows_amd64_rtools;windows_amd64_mingw;linux_amd64_musl"
+  excluded_platforms: "wasm_mvp;wasm_eh;wasm_threads"
   requires_toolchains: "rust;python3"
   maintainers:
-    - geosquareai
+    - randyaswin
 
 repo:
-  github: geosquareai/duckdb-geosquare-v2   # public mirror, to be created
+  github: geosquareai/geosquare-engine
+  build_directory: bindings/duckdb
   ref: 0000000000000000000000000000000000000000
 
 docs:
@@ -33,3 +28,5 @@ docs:
     lon/lat to cell, polygon/line to cells with coverage ratios (spec 2.0), Int64 packed
     ids and topology, and cell datasets (flat or gid_prefix-partitioned Parquet and
     Iceberg tables) read and written from SQL.
+
+    Source: https://github.com/geosquareai/geosquare-engine (bindings/duckdb).
