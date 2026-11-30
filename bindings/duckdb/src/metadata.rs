@@ -52,7 +52,7 @@ impl PerColumn {
         }
     }
 
-    fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.all.is_none() && self.map.is_empty()
     }
 
@@ -98,6 +98,12 @@ pub struct Extra {
     pub source: Option<Map<String, Json>>,
     pub coverage: Option<Map<String, Json>>,
     pub notes: Option<String>,
+    /// Parent rule per value column (spec `space_aggregation`): a manifest 1.1 dataset keeps it
+    /// in `value_fields`, a 1.0 dataset (the 1.0 contract has no key for it) in
+    /// `dataset_info.columns.<name>.space_aggregation`.
+    pub space_aggregation: PerColumn,
+    /// Weight of the parent rule (`area` or a COUNT / TOTAL column), stored like the rule.
+    pub space_weight: PerColumn,
 }
 
 fn object(text: Option<String>, what: &str) -> Result<Option<Map<String, Json>>, E> {
@@ -122,6 +128,8 @@ impl Extra {
             source: object(p.text("source"), "source")?,
             coverage: object(p.text("coverage"), "coverage")?,
             notes: p.text("notes"),
+            space_aggregation: PerColumn::parse(p.text("space_aggregation"), "space_aggregation")?,
+            space_weight: PerColumn::parse(p.text("space_weight"), "space_weight")?,
         })
     }
 
@@ -135,6 +143,8 @@ impl Extra {
             && self.source.is_none()
             && self.coverage.is_none()
             && self.notes.is_none()
+            && self.space_aggregation.is_empty()
+            && self.space_weight.is_empty()
     }
 }
 
@@ -162,8 +172,97 @@ fn merge_section(
     Ok(())
 }
 
-/// Apply the contract fields of `e` to a cell manifest.
-pub fn apply(manifest: &mut Json, e: &Extra) -> Result<(), E> {
+/// Whether a manifest is 1.1 (stores the parent rules in its value fields).
+pub fn is_v11(manifest: &Json) -> bool {
+    manifest.get("manifest_version").and_then(Json::as_str) == Some("1.1")
+}
+
+/// The stored parent rule and weight of `column`: the manifest value field (1.1), else the
+/// dataset_info column entry (1.0).
+pub fn stored_rule(manifest: &Json, info: Option<&Json>, column: &str) -> (Option<String>, Option<String>) {
+    let field = manifest
+        .get("value_fields")
+        .and_then(Json::as_array)
+        .and_then(|a| a.iter().find(|f| f.get("name").and_then(Json::as_str) == Some(column)));
+    let text = |v: Option<&Json>, k: &str| v.and_then(|v| v.get(k)).and_then(Json::as_str).map(str::to_string);
+    let col = info.and_then(|i| i.get("columns")).and_then(|c| c.get(column));
+    (
+        text(field, "space_aggregation").or_else(|| text(col, "space_aggregation")),
+        text(field, "space_weight").or_else(|| text(col, "space_weight")),
+    )
+}
+
+/// Check the parent rules `e` gives against each column's semantics (spec 2.0 dataset metadata
+/// section 4): the rule must be allowed for the semantics and a weight must be `area` or a COUNT
+/// or TOTAL value column. A rule given without a weight keeps the stored weight, and the other
+/// way round. A 1.1 manifest gets them in its value fields; 1.0 keeps them in dataset_info
+/// (see `info`).
+fn apply_rules(manifest: &mut Json, e: &Extra, prev_info: Option<&Json>) -> Result<(), E> {
+    if e.space_aggregation.is_empty() && e.space_weight.is_empty() {
+        return Ok(());
+    }
+    let snapshot = manifest.clone();
+    let fields: Vec<Json> = snapshot.get("value_fields").and_then(Json::as_array).cloned().unwrap_or_default();
+    let sem_of = |n: &str| {
+        fields
+            .iter()
+            .find(|f| f.get("name").and_then(Json::as_str) == Some(n))
+            .and_then(|f| f.get("semantics"))
+            .and_then(Json::as_str)
+            .map(str::to_ascii_uppercase)
+    };
+    for k in e.space_aggregation.map.iter().chain(&e.space_weight.map).map(|(k, _)| k) {
+        if !k.contains('*') && sem_of(k).is_none() {
+            return Err(format!("space_aggregation / space_weight name {k:?}, which is not a value column").into());
+        }
+    }
+    let v11 = is_v11(&snapshot);
+    let mut out = Vec::new();
+    for f in &fields {
+        let name = f.get("name").and_then(Json::as_str).unwrap_or("");
+        let (rule_given, weight_given) = (e.space_aggregation.get(name), e.space_weight.get(name));
+        if rule_given.is_none() && weight_given.is_none() {
+            continue;
+        }
+        let (rule_old, weight_old) = stored_rule(&snapshot, prev_info, name);
+        let rule = rule_given.map(str::to_string).or(rule_old);
+        let weight = match weight_given {
+            Some(w) if w.eq_ignore_ascii_case("null") || w.is_empty() => None,
+            Some(w) => Some(w.to_string()),
+            None if rule_given.is_some() => None, // a new rule starts without the old weight
+            None => weight_old,
+        };
+        let semantics = f.get("semantics").and_then(Json::as_str).unwrap_or("");
+        let (rule, weight) = match crate::dataset::space_rule(name, semantics, rule, weight)? {
+            Some(rw) => rw,
+            None => ("none".to_string(), None),
+        };
+        if let Some(w) = weight.as_deref().filter(|w| *w != "area") {
+            match sem_of(w).as_deref() {
+                Some("COUNT" | "TOTAL") => {}
+                _ => return Err(format!("column {name}: space_weight {w:?} must be area or a COUNT or TOTAL value column").into()),
+            }
+        }
+        out.push((name.to_string(), rule, weight));
+    }
+    if v11 {
+        if let Some(fs) = manifest.get_mut("value_fields").and_then(Json::as_array_mut) {
+            for f in fs {
+                let name = f.get("name").and_then(Json::as_str).unwrap_or("").to_string();
+                if let Some((_, r, w)) = out.iter().find(|(n, _, _)| *n == name) {
+                    f["space_aggregation"] = json!(r);
+                    f["space_weight"] = json!(w);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Apply the contract fields of `e` to a cell manifest. `prev_info` is the dataset_info of the
+/// dataset being changed (stored 1.0 rules).
+pub fn apply(manifest: &mut Json, e: &Extra, prev_info: Option<&Json>) -> Result<(), E> {
+    apply_rules(manifest, e, prev_info)?;
     if let Some(fields) = manifest
         .get_mut("value_fields")
         .and_then(Json::as_array_mut)
@@ -224,6 +323,19 @@ pub fn info(prev: Option<&Json>, manifest: &Json, e: &Extra) -> Json {
             entry["description"] = json!(d);
         }
         entry["unit"] = f.get("unit").cloned().unwrap_or(Json::Null);
+        // Manifest 1.0 has no key for the parent rule: it is kept here (checked in apply).
+        if !is_v11(manifest) {
+            if let Some(r) = e.space_aggregation.get(name) {
+                entry["space_aggregation"] = json!(r);
+                if e.space_weight.get(name).is_none() {
+                    entry["space_weight"] = Json::Null;
+                }
+            }
+            if let Some(w) = e.space_weight.get(name) {
+                let none = w.eq_ignore_ascii_case("null") || w.is_empty();
+                entry["space_weight"] = if none { Json::Null } else { json!(w) };
+            }
+        }
     }
     out["columns"] = Json::Object(columns);
     out

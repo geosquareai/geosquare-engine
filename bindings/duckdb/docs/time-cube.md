@@ -6,7 +6,7 @@ holds one row per cell and period instead of one row per cell: daily rainfall, h
 traffic, monthly night lights. Every SQL block below runs in `tests/test_docs_examples.py`;
 `/data/...` points at a temporary folder there.
 
-Contents: [periods](#periods) · [writing](#writing) · [reading](#reading-a-period-or-a-range) ·
+Contents: [periods](#periods) · [writing](#writing) · [reading](#reading-a-period-or-a-range) (latest by default) ·
 [roll-up in time](#roll-up-in-time) · [with space](#time-and-space-together) ·
 [several datasets](#several-datasets) · [changing](#append-upsert-compact) ·
 [checks](#checks-and-metadata) · [storage](#how-it-is-stored)
@@ -70,9 +70,15 @@ Time options of `write_cell_dataset`:
 - `period_type` — `year`, `month`, `day`, `hour` (with `bucket_hours`) or `hour:N`
 - `period_start`, `period_end` — the declared range `[start, end)`; by default the first
   period of the data and the period after the last one. Every row must be inside it.
-- `time_aggregation` — how a MEASUREMENT column rolls up in time: `mean`, `min` or `max`,
-  one word for all MEASUREMENT columns or `'{"rain_mm": "max"}'`. COUNT and TOTAL always
-  sum; CATEGORICAL cannot be rolled up in time.
+- `time_aggregation` — how a MEASUREMENT column rolls up in time: `mean`, `min`, `max` or
+  `sum` (rainfall: a mean in space, a sum over days), one word for all MEASUREMENT columns or
+  `'{"rain_mm": "max"}'`. COUNT and TOTAL always sum; CATEGORICAL cannot be rolled up in time.
+  `sum` is an extension of geosquare-v2, whose Python `time_rollup` (and the 0.1.0 build)
+  accept mean, min and max only. Change it later with `update_cell_metadata(path,
+  time_aggregation := ...)`.
+- `default_period` — the period a read without period parameters returns (see below).
+- `space_aggregation`, `space_weight` — the parent rules `rollup_level` uses, stored with the
+  cube (see [write-guide.md](write-guide.md#parent-rules-stored-with-the-data)).
 - `time_chunk` — `month` (default), `year`, `day` or `none`: how many periods one data file
   holds (partitioned and Iceberg). Smaller chunks skip more files for a short range; larger
   ones make fewer files.
@@ -83,9 +89,18 @@ cube), periods outside the declared range, two rows for one cell and period, and
 
 ## Reading a period or a range
 
+Without a period parameter (and without `time_rollup`) a read returns the **latest period**
+only: one row per cell, so the same query works on cell values and on a cube. The latest
+period is the one before the manifest's exclusive `period_end`, which every append moves
+forward. `period := 'all'` returns the whole cube (and is accepted, and ignored, on datasets
+without periods). `time_rollup` without a range still rolls up the whole cube.
+
 ```sql
--- the whole cube: one row per cell and day
+-- the latest day only: one row per cell
 SELECT count(*), min(period), max(period) FROM read_cell_dataset('/data/rain_ice');
+
+-- the whole cube: one row per cell and day
+SELECT count(*), min(period), max(period) FROM read_cell_dataset('/data/rain_ice', period := 'all');
 
 -- one day, one month (a coarser label means every period inside it), a half-open range
 SELECT count(*) FROM read_cell_dataset('/data/rain_ice', period := '2026-02-03');
@@ -99,6 +114,25 @@ FROM query_cell_dataset('/data/rain_ice',
   geometry := 'POLYGON ((106.79 -6.23, 106.80 -6.23, 106.80 -6.22, 106.79 -6.22, 106.79 -6.23))',
   period_from := '2026-03-01', period_to := '2026-03-08')
 GROUP BY 1 ORDER BY 1;
+```
+
+### Default period
+
+A cube can name the period a bare read returns: `default_period` (a label of the cube's
+period type inside `[period_start, period_end)`), at write time or with
+`update_cell_metadata`; `'latest'` clears it. Without it the default is the latest period and
+moves with every append; a stored default stays where it is when appends extend the cube (a
+rewrite drops it only when the new range no longer holds it). `cell_dataset_info` shows
+`default_period` (NULL when none is stored) and `resolved_default_period` (the period a read
+without period parameters returns). `period := 'all'`, explicit `period` / `period_from` /
+`period_to` and `time_rollup` are not affected. The value is a top-level `default_period` key of
+the cube's manifest; builds without it (0.1.0) ignore it.
+
+```sql
+SELECT * FROM update_cell_metadata('/data/rain_part', default_period := '2026-02-01');
+SELECT default_period, resolved_default_period FROM cell_dataset_info('/data/rain_part');
+SELECT count(*), min(period) FROM read_cell_dataset('/data/rain_part');   -- 2026-02-01 only
+SELECT * FROM update_cell_metadata('/data/rain_part', default_period := 'latest');
 ```
 
 `period` and `period_from` / `period_to` take a label of the dataset's period type or a
@@ -145,7 +179,21 @@ ORDER BY gid, period;
 
 `query_cell_dataset([...])` joins time cubes on (cell, period) and datasets without periods
 on the cell alone, so a static value repeats for every period. Period parameters apply to
-the time cubes.
+the time cubes. Without period parameters every cube returns its own default period (stored
+`default_period`, else its latest), so a yearly and a monthly cube each give their own period
+and, with the default join, their rows do not meet (different labels never match). An
+explicit label applies to every cube as written: a coarser label (`'2026'`) selects every
+period inside it, a label finer than a cube's periods is refused for that cube.
+
+`time_join := 'asof'` joins cubes of different period types: the cubes of the finest period
+type join on equal labels, and each coarser cube gives every row the value of its latest
+selected period that starts at or before the row's period (the period containing it when there
+is one; a 2026 day takes the 2025 value of a yearly cube without 2026). Each cube then also
+reads the period parameters at its own type (a day label selects the year containing it, one
+period earlier is read too so the ASOF join finds a value), and `time_rollup` to a type finer
+than a cube leaves that cube as it is. Datasets at different levels are joined at the finest
+level (see [query-examples.md](query-examples.md#datasets-at-different-levels)), so a daily
+5 km rainfall cube joins 50 m tables directly.
 
 ```sql
 SELECT * FROM write_cell_dataset(
@@ -157,6 +205,20 @@ SELECT period, sum(rain_mm * people) / sum(people) AS rain_per_person
 FROM query_cell_dataset(['/data/rain_ice', '/data/people'],
   geometry := 'POLYGON ((106.79 -6.23, 106.80 -6.23, 106.80 -6.22, 106.79 -6.22, 106.79 -6.23))',
   period := '2026-02')
+GROUP BY 1 ORDER BY 1;
+```
+
+```sql
+-- a yearly cube next to the daily one: each day takes the year containing it
+SELECT * FROM write_cell_dataset(
+  'SELECT packed_id, y AS period, (packed_id % 7)::DOUBLE AS households
+   FROM polygon_to_cells(''ID'', ''POLYGON ((106.78 -6.24, 106.84 -6.24, 106.84 -6.20, 106.78 -6.20, 106.78 -6.24))'', 12), (VALUES (''2025''), (''2026'')) t(y)',
+  '/data/households', layout := 'flat', period_type := 'year', value_semantics := 'COUNT');
+
+SELECT period, sum(rain_mm * households) / sum(households) AS rain_per_household
+FROM query_cell_dataset(['/data/rain_ice', '/data/households'],
+  geometry := 'POLYGON ((106.79 -6.23, 106.80 -6.23, 106.80 -6.22, 106.79 -6.22, 106.79 -6.23))',
+  period := '2026-02', time_join := 'asof')
 GROUP BY 1 ORDER BY 1;
 ```
 

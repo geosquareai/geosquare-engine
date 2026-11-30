@@ -215,7 +215,8 @@ joins, writes, snapshots, S3/HTTP, choosing a partition level):
 Creating and changing datasets (create, insert, update/upsert, delete, schema and partition
 changes, for every layout): [docs/write-guide.md](docs/write-guide.md).
 Time cubes (`cell_time_values`, one row per cell and period: `period_type`, `period`,
-`period_from` / `period_to`, `time_rollup`, file pruning by period):
+`period_from` / `period_to`, `time_rollup`, file pruning by period; a read without a period
+returns the cube's `default_period`, else the latest period, `period := 'all'` the whole cube):
 [docs/time-cube.md](docs/time-cube.md).
 Compact cell sets (`cell_compact_set`), CATEGORICAL `majority_weighted` roll-ups, features to
 cells by value semantics, operational country boundaries, Crosswalk 1.0, time values from any
@@ -226,7 +227,8 @@ with one API (`summarize`, `cells`, `rollup`, `atPoints`, `featureCollection`, `
 `write`): [examples/](examples/README.md).
 
 These follow the geosquare-v2 cell dataset contract (`manifest.json`, the manifest embedded
-in every Parquet file under `geosquare.manifest`, files sorted by `packed_id`).
+in every Parquet file under `geosquare.manifest` unless an Iceberg table opts out with
+`embed_manifest := false`, files sorted by `packed_id`).
 
 | Layout | Files |
 |---|---|
@@ -357,6 +359,31 @@ drops old Iceberg snapshots and deletes the files only they used (see
 
 `query_cell_datasets([path, ...], ...)` (or `query_cell_dataset([path, ...], ...)`) queries several
 datasets over one area and joins them per cell (same parameters as `query_cell_dataset`, plus `fill_nulls`).
+Datasets at different levels give rows at the finest level (or `downscale_level`): a coarser
+dataset joins through each cell's ancestor, COUNT/TOTAL split over the descendants and other
+semantics copied (`downscale_rule := 'copy' | 'split'`). Time cubes of different period types
+join ASOF with `time_join := 'asof'`. See
+[docs/query-examples.md](docs/query-examples.md#datasets-at-different-levels).
+
+Instead of an area, `query_cell_dataset` / `query_cell_datasets` take `cells := [packed_id, ...]`
+(rows in list order) or `v1_gids := [...]` (one row per v1 gid with `v1_gid` and `v1_split`;
+COUNT/TOTAL divided among the gids sharing a v2 cell). Lists of hundreds of thousands of cells
+work; pass them as a prepared-statement parameter. See
+[docs/query-examples.md](docs/query-examples.md#cell-lists-cells-and-v1_gids).
+
+Planned reads of Iceberg data fetch the data files up to `GEOSQUARE_V2_WHOLE_FILE_BYTES`
+(default 1 MiB, 0 off) whole (up to `GEOSQUARE_V2_WHOLE_FILE_WIDE_BYTES`, 16 MiB, for wide
+reads on DuckDB before 2.0) and the footers of larger ones, in parallel
+(`GEOSQUARE_V2_PREFETCH_THREADS`, default 16), into DuckDB's external file cache before the
+query runs, and return area rows sorted by `packed_id` (see
+[remote reads](docs/query-examples.md#remote-reads)).
+
+`write_cell_dataset(..., embed_manifest := false)` leaves the manifest out of the footers of a
+new Iceberg table (default `true`); `space_aggregation` / `space_weight` are stored for manifest
+1.0 datasets and time cubes too (in `dataset_info`), and `update_cell_metadata` takes
+`space_aggregation`, `space_weight`, `time_aggregation` (time cubes; `sum` is allowed for
+MEASUREMENT) and `default_period` (the period a time-cube read without period returns; see
+[docs/time-cube.md](docs/time-cube.md#default-period)).
 
 `read_cell_dataset` / `query_cell_dataset` take `rollup_level := L` for one row per level-L
 ancestor cell (1 km = 9, 10 km = 7), each value column aggregated by its manifest
@@ -398,7 +425,9 @@ version hint, so `iceberg_scan('<table dir>')` also sees the newest snapshot.
 tests/wasm/run.sh                                       # DuckDB-Wasm in headless Chromium vs native
 ./build.sh
 tests/run_versions.sh                                   # spec 2.0 vectors on DuckDB 1.4.0 ... 2.0.0
-TESTS="tests/test_vectors.py tests/test_datasets.py tests/test_iceberg_planned.py tests/test_fill_nulls.py tests/test_docs_examples.py tests/test_multi_db.py tests/test_detect.py" tests/run_versions.sh
+TESTS="tests/test_vectors.py tests/test_datasets.py tests/test_iceberg_planned.py tests/test_fill_nulls.py tests/test_docs_examples.py tests/test_multi_db.py tests/test_detect.py tests/test_serving.py" tests/run_versions.sh
+# against another build (e.g. the published one for the same DuckDB version): existing calls give the same rows
+python tests/test_compat_published.py build/linux_amd64/geosquare_v2.duckdb_extension <other>/geosquare_v2.duckdb_extension
 python tests/test_metadata.py build/linux_amd64/geosquare_v2.duckdb_extension   # needs pyiceberg, geosquare_v2
 python tests/test_iceberg_metrics.py build/linux_amd64/geosquare_v2.duckdb_extension   # needs pyiceberg
 # needs geosquare_v2, shapely, pyiceberg:

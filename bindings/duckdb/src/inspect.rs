@@ -182,7 +182,7 @@ pub fn plan_validate(p: &Params) -> Result<Plan, E> {
         .flatten()
         .filter_map(|f| f.get("name").and_then(Json::as_str).map(str::to_string))
         .collect();
-    let from = format!("read_cell_dataset({})", lit(&root));
+    let from = format!("read_cell_dataset({}, period := 'all')", lit(&root)); // whole cube, not the latest period
     let cols: Vec<String> = sql::query_text_on(
         &lease,
         &format!("SELECT column_name FROM (DESCRIBE SELECT * FROM {from})"),
@@ -517,7 +517,7 @@ pub fn plan_stats(p: &Params) -> Result<Plan, E> {
     if fields.is_empty() {
         return Err("cell_dataset_stats needs the value columns of the cell manifest".into());
     }
-    let from = format!("read_cell_dataset({})", lit(&root));
+    let from = format!("read_cell_dataset({}, period := 'all')", lit(&root)); // whole cube, not the latest period
     let scan = |names: &[&(String, String)]| -> Result<HashMap<String, ScanStats>, E> {
         if names.is_empty() {
             return Ok(HashMap::new());

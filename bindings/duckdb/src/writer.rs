@@ -8,8 +8,9 @@
 //! * iceberg     — one sorted file per `truncate(W, packed_id)` partition, then a new
 //!   snapshot (manifest, manifest list, metadata JSON, version hint)
 //!
-//! Every Parquet file carries the cell manifest under the key `geosquare.manifest`, and
-//! files are zstd-compressed with small row groups so packed_id ranges prune well.
+//! Every Parquet file carries the cell manifest under the key `geosquare.manifest` (Iceberg
+//! tables can opt out with `embed_manifest := false`; the table property holds it), and files
+//! are zstd-compressed with small row groups so packed_id ranges prune well.
 
 use crate::{
     dataset::{self, join, MANIFEST_FILE, MANIFEST_KEY, PREFIX_INDEX_FILE},
@@ -111,6 +112,12 @@ pub struct Options {
     /// Time cube (`cell_time_values`): one row per (cell, period). Set by `period_type`, or
     /// taken from the dataset being appended to or overwritten.
     time: Option<TimeOpt>,
+    /// `embed_manifest`: copy the cell manifest into every Parquet footer (`geosquare.manifest`).
+    /// None: true, or for an Iceberg table what it was written with (table property
+    /// `geosquare.embed-manifest`). Only Iceberg tables may turn it off.
+    embed_manifest: Option<bool>,
+    /// `default_period` of a time cube ('latest' clears it); None keeps the dataset's.
+    default_period: Option<String>,
 }
 
 /// Time settings of a write (`period_type`, `bucket_hours`, `period_start`, `period_end`,
@@ -122,7 +129,7 @@ struct TimeOpt {
     end: Option<String>,
     /// Width of the label prefix one data file holds (0 none, 4 year, 7 month, 10 day).
     chunk: usize,
-    /// `time_aggregation` of MEASUREMENT columns: one word (mean, min, max) or `{column: rule}`.
+    /// `time_aggregation` of MEASUREMENT columns: one word (mean, min, max, sum) or `{column: rule}`.
     aggregation: Option<String>,
 }
 
@@ -228,6 +235,8 @@ pub fn plan_write(p: &Params) -> Result<Plan, E> {
         version: "1.0".into(),
         gov,
         compact_extent: p.int("compact_extent").is_some_and(|v| v != 0),
+        embed_manifest: p.int("embed_manifest").map(|v| v != 0),
+        default_period: p.text("default_period"),
         s3: s3_params(p),
         time: match p.text("period_type") {
             Some(t) => {
@@ -253,6 +262,9 @@ pub fn plan_write(p: &Params) -> Result<Plan, E> {
     };
     if o.time.is_some() && o.manifest_version.as_deref() == Some("1.1") {
         return Err("time cubes are written as manifest 1.0; manifest_version := '1.1' is not supported for them yet".into());
+    }
+    if o.embed_manifest == Some(false) && o.layout != "iceberg" {
+        return Err("embed_manifest := false is for Iceberg tables: flat and partitioned files carry the manifest for readers of single files (geosquare_v2 read_cell_dataset)".into());
     }
     if !matches!(o.identity.as_str(), "query" | "compact") {
         return Err(
@@ -825,11 +837,14 @@ fn compact(
         version: "1.0".into(),
         gov: Default::default(),
         compact_extent: false,
+        embed_manifest: None,
+        default_period: None,
         s3: s3.clone(),
         // Taken from the dataset (period type, chunking) by inherit_time; the range is kept.
         time: None,
     };
-    let query = format!("SELECT * FROM read_cell_dataset({})", lit(&root));
+    // period := 'all': a time cube is compacted whole, not only its latest period.
+    let query = format!("SELECT * FROM read_cell_dataset({}, period := 'all')", lit(&root));
     write(&query, &root, &o)
 }
 
@@ -1204,9 +1219,11 @@ fn manifest(
     if let Some((prev, _)) = &o.prev {
         inherit(&mut m, prev, o);
     }
-    crate::metadata::apply(&mut m, &o.extra)?;
+    crate::metadata::apply(&mut m, &o.extra, o.prev.as_ref().map(|(_, i)| i))?;
     if let Some(t) = &st.time {
         time_manifest(&mut m, t, o)?;
+    } else if o.default_period.is_some() {
+        return Err("default_period is for time cubes: pass period_type := 'day' (or year, month, hour)".into());
     }
     if let Some(f) = facts {
         let prev = o.prev.as_ref().map(|(p, _)| p);
@@ -1237,6 +1254,27 @@ fn time_manifest(m: &mut Json, t: &StagedTime, o: &Options) -> Result<(), E> {
     m["timezone"] = json!("UTC");
     m["period_start"] = json!(start);
     m["period_end"] = json!(end);
+    // default_period: the period a read without period parameters returns (else the latest).
+    // Given: checked against the range; 'latest' clears it. Not given: the dataset's is kept
+    // while it lies in the new range (appends never move it).
+    let kept = o.prev.as_ref().and_then(|(p, _)| p.get("default_period")).and_then(Json::as_str).map(str::to_string);
+    let inside = |d: &str| crate::timequery::check_default(d, &t.grain, Some(&start), Some(&end)).is_ok();
+    let default = match o.default_period.as_deref() {
+        Some(x) if x.eq_ignore_ascii_case("latest") => None,
+        Some(x) => {
+            crate::timequery::check_default(x, &t.grain, Some(&start), Some(&end))?;
+            Some(x.to_string())
+        }
+        None => kept.filter(|d| inside(d)),
+    };
+    match default {
+        Some(d) => m["default_period"] = json!(d),
+        None => {
+            if let Some(obj) = m.as_object_mut() {
+                obj.remove("default_period");
+            }
+        }
+    }
     m["identity"]["period_column"] = json!("period");
     m["identity"]["unique_gid"] = json!(false);
     m["identity"]["unique_key"] = json!(["gid", "period"]);
@@ -1256,7 +1294,7 @@ fn time_manifest(m: &mut Json, t: &StagedTime, o: &Options) -> Result<(), E> {
     let map = match t.aggregation.as_deref().map(str::trim) {
         Some(x) if x.starts_with('{') => match serde_json::from_str::<Json>(x) {
             Ok(Json::Object(m)) => Some(m),
-            _ => return Err("time_aggregation must be mean, min, max or a JSON object {column: rule}".into()),
+            _ => return Err("time_aggregation must be mean, min, max, sum or a JSON object {column: rule}".into()),
         },
         _ => None,
     };
@@ -1275,8 +1313,8 @@ fn time_manifest(m: &mut Json, t: &StagedTime, o: &Options) -> Result<(), E> {
                 _ => None,
             };
             if let Some(g) = &given {
-                if !matches!(g.as_str(), "mean" | "min" | "max") {
-                    return Err(format!("time_aggregation of {name} must be mean, min or max; received {g:?}").into());
+                if !matches!(g.as_str(), "mean" | "min" | "max" | "sum") {
+                    return Err(format!("time_aggregation of {name} must be mean, min, max or sum; received {g:?}").into());
                 }
             }
             f["time_aggregation"] = match given {
@@ -1382,12 +1420,17 @@ fn is_numeric_semantics(s: &str) -> bool {
     )
 }
 
-fn parquet_options(o: &Options, manifest: &Json, extra: &str) -> String {
+/// COPY options of a data file, with the cell manifest embedded under `geosquare.manifest`
+/// unless `manifest` is None (an Iceberg table written with `embed_manifest := false`: its
+/// manifest is the table property of the same name; in a wide table the embedded copy is most
+/// of a small file's footer, 38.7 KB of 78 KB for the 228-column people table).
+fn parquet_options(o: &Options, manifest: Option<&Json>, extra: &str) -> String {
+    let kv = manifest.map_or(String::new(), |m| {
+        format!(", KV_METADATA {{{}: {}}}", lit(MANIFEST_KEY), lit(&m.to_string()))
+    });
     format!(
-        "FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE {}, KV_METADATA {{{}: {}}}{extra}",
-        o.row_group_size,
-        lit(MANIFEST_KEY),
-        lit(&manifest.to_string())
+        "FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE {}{kv}{extra}",
+        o.row_group_size
     )
 }
 
@@ -1624,15 +1667,6 @@ fn resolve_version(o: &Options, root: &str) -> Result<String, E> {
         .clone()
         .or_else(|| prev.clone())
         .unwrap_or_else(|| "1.0".into());
-    if version != "1.1"
-        && o.rollup_level.is_none()
-        && (o.space_aggregation.is_some() || o.space_weight.is_some())
-    {
-        return Err(
-            "space_aggregation and space_weight need rollup_level (or manifest_version := '1.1')"
-                .into(),
-        );
-    }
     match (version.as_str(), o.mode.as_str(), prev.as_deref()) {
         ("1.1", "upsert", _) => Err(format!(
             "{root}: mode 'upsert' is not available for manifest 1.1 yet; use mode := 'append' or 'overwrite'"
@@ -1804,7 +1838,7 @@ fn write_flat(
             "COPY (SELECT {} FROM {stage} ORDER BY packed_id) TO {} ({})",
             folder_columns(st, o),
             lit(&join(root, "data/part-00000.parquet")),
-            parquet_options(o, &m, "")
+            parquet_options(o, Some(&m), "")
         ),
     )?;
     write_manifest(lease, root, &m)?;
@@ -1845,7 +1879,7 @@ fn write_flat_time(
             "COPY (SELECT gid, period, {} FROM {stage} ORDER BY packed_id, period) TO {} ({})",
             names.join(", "),
             lit(&join(root, &format!("data/{}", dataset::TIME_FILE))),
-            parquet_options(o, &m, "")
+            parquet_options(o, Some(&m), "")
         ),
     )?;
     write_manifest(lease, root, &m)?;
@@ -1935,7 +1969,7 @@ fn write_partitioned(
         st.rows,
         facts.as_ref(),
     )?;
-    let (columns, options) = (folder_columns(st, o), parquet_options(o, &m, ""));
+    let (columns, options) = (folder_columns(st, o), parquet_options(o, Some(&m), ""));
     let order = if st.time.is_some() { "packed_id, period" } else { "packed_id" };
     let files = jobs.len();
     sql::par_map(jobs, write_threads(), |l, (lo, hi, time_filter, target)| {
@@ -2388,7 +2422,7 @@ fn write_iceberg(
         let table = crate::icefast::load(lease, root, meta_path, meta)?;
         let planned = table
             .as_ref()
-            .map(|t| t.files_for(lease, &span, None))
+            .map(|t| t.files_for(lease, &span, None).map(|o| o.map(|v| v.into_iter().map(|f| f.path).collect::<Vec<String>>())))
             .transpose()?
             .flatten();
         let scan = |files: &[String]| -> String {
@@ -2582,9 +2616,18 @@ fn write_iceberg(
         prev_total - replaced_rows + staged_rows,
         facts.as_ref(),
     )?;
+    // Iceberg readers take the manifest from the table property; the per-file copy is kept by
+    // default for readers of single files and can be turned off per table (it is most of a
+    // small wide file's footer).
+    let embed = o.embed_manifest.unwrap_or_else(|| {
+        prev.as_ref()
+            .and_then(|(_, m)| m.pointer("/properties/geosquare.embed-manifest"))
+            .and_then(Json::as_str)
+            != Some("false")
+    });
     let copy_options = parquet_options(
         o,
-        &cell_manifest,
+        embed.then_some(&cell_manifest),
         &format!(", FIELD_IDS {{{}}}", field_ids.join(", ")),
     );
     let mut agg = vec!["count(*)".to_string()];
@@ -2912,6 +2955,11 @@ fn write_iceberg(
     } else {
         props.remove(MANIFEST_KEY);
     }
+    if embed {
+        props.remove("geosquare.embed-manifest");
+    } else {
+        props.insert("geosquare.embed-manifest".into(), json!("false"));
+    }
     props.insert(
         crate::metadata::INFO_KEY.into(),
         json!(table_info.to_string()),
@@ -3227,19 +3275,80 @@ fn alter(
 pub fn plan_update(p: &Params) -> Result<Plan, E> {
     let path = p.pos_text(0, "path")?;
     let extra = crate::metadata::Extra::from_params(p)?;
-    if extra.is_empty() {
-        return Err("nothing to update: pass units, column_descriptions, title, description, data_period, data_version, source, coverage or notes".into());
+    let time_aggregation = p.text("time_aggregation");
+    let default_period = p.text("default_period");
+    if extra.is_empty() && time_aggregation.is_none() && default_period.is_none() {
+        return Err("nothing to update: pass units, column_descriptions, title, description, data_period, data_version, source, coverage, notes, space_aggregation, space_weight, time_aggregation or default_period".into());
     }
     let s3 = s3_params(p);
     Ok(Plan::Action(
-        Box::new(move || update_metadata(&path, &extra, &s3)),
+        Box::new(move || update_metadata(&path, &extra, time_aggregation.as_deref(), default_period.as_deref(), &s3)),
         vec!["path".into(), "metadata".into(), "value_columns".into()],
     ))
+}
+
+/// `default_period` given to update_cell_metadata: a label of the cube's period type inside
+/// `[period_start, period_end)`, or 'latest' to clear it.
+fn set_default_period(manifest: &mut Json, given: Option<&str>) -> Result<(), E> {
+    let Some(given) = given else { return Ok(()) };
+    let Some(grain) = crate::timequery::grain_of(Some(manifest))? else {
+        return Err("default_period is for time cubes (cell_time_values)".into());
+    };
+    if given.eq_ignore_ascii_case("latest") {
+        if let Some(o) = manifest.as_object_mut() {
+            o.remove("default_period");
+        }
+        return Ok(());
+    }
+    let text = |k: &str| manifest.get(k).and_then(Json::as_str).map(str::to_string);
+    crate::timequery::check_default(given, &grain, text("period_start").as_deref(), text("period_end").as_deref())?;
+    manifest["default_period"] = json!(given);
+    Ok(())
+}
+
+/// `time_aggregation` given to update_cell_metadata: set on the MEASUREMENT fields of a time cube
+/// (one word for all of them, or `{column: rule}`).
+fn time_rules(manifest: &mut Json, given: Option<&str>) -> Result<(), E> {
+    let Some(given) = given else { return Ok(()) };
+    if manifest.get("dataset_type").and_then(Json::as_str) != Some("cell_time_values") {
+        return Err("time_aggregation is for time cubes (cell_time_values)".into());
+    }
+    let map = PerColumn::parse(Some(given.to_string()), "time_aggregation")?;
+    let names: Vec<String> = manifest["value_fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f.get("name").and_then(Json::as_str).map(str::to_string))
+        .collect();
+    if given.trim_start().starts_with('{') {
+        let m: serde_json::Map<String, Json> = serde_json::from_str(given)?;
+        if let Some(k) = m.keys().find(|k| !names.contains(k)) {
+            return Err(format!("time_aggregation names {k:?}, which is not a value column").into());
+        }
+    }
+    for f in manifest["value_fields"].as_array_mut().into_iter().flatten() {
+        let name = f.get("name").and_then(Json::as_str).unwrap_or("").to_string();
+        let measurement = f.get("semantics").and_then(Json::as_str) == Some("MEASUREMENT");
+        let Some(rule) = map.get(&name) else { continue };
+        if !measurement {
+            if given.trim_start().starts_with('{') {
+                return Err(format!("time_aggregation of {name}: only MEASUREMENT columns take one (COUNT and TOTAL always sum)").into());
+            }
+            continue;
+        }
+        if !matches!(rule, "mean" | "min" | "max" | "sum") {
+            return Err(format!("time_aggregation of {name} must be mean, min, max or sum; received {rule:?}").into());
+        }
+        f["time_aggregation"] = json!(rule);
+    }
+    Ok(())
 }
 
 fn update_metadata(
     path: &str,
     extra: &crate::metadata::Extra,
+    time_aggregation: Option<&str>,
+    default_period: Option<&str>,
     s3: &S3Params,
 ) -> Result<Vec<Vec<Option<String>>>, E> {
     use crate::metadata::{self as md, INFO_FILE, INFO_KEY};
@@ -3259,7 +3368,9 @@ fn update_metadata(
             };
             let mut manifest = prop(&meta, MANIFEST_KEY)
                 .ok_or("the table has no cell manifest (geosquare.manifest)")?;
-            md::apply(&mut manifest, extra)?;
+            md::apply(&mut manifest, extra, prop(&meta, INFO_KEY).as_ref())?;
+            time_rules(&mut manifest, time_aggregation)?;
+            set_default_period(&mut manifest, default_period)?;
             // A 1.1 manifest keeps the dataset title in governance too.
             if let (Some(title), "1.1") = (&extra.title, manifest_version_of(&manifest).as_str()) {
                 manifest["governance"]["title"] = json!(title);
@@ -3345,7 +3456,6 @@ fn update_metadata(
                         .into(),
                 );
             }
-            md::apply(&mut manifest, extra)?;
             let prev: Option<Json> = sql::query_text_on(
                 &lease,
                 &format!(
@@ -3357,6 +3467,9 @@ fn update_metadata(
             .and_then(|r| r.into_iter().next())
             .and_then(|r| r.into_iter().next().flatten())
             .and_then(|t| serde_json::from_str(&t).ok());
+            md::apply(&mut manifest, extra, prev.as_ref())?;
+            time_rules(&mut manifest, time_aggregation)?;
+            set_default_period(&mut manifest, default_period)?;
             let info = md::info(prev.as_ref(), &manifest, extra);
             write_manifest(&lease, &root, &manifest)?;
             write_json(&lease, &join(&root, INFO_FILE), &info)?;

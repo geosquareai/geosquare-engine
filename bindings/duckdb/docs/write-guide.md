@@ -203,6 +203,55 @@ SELECT * FROM write_cell_dataset('SELECT * FROM read_cell_dataset(''/data/w_ice'
 SELECT level, row_count FROM cell_dataset_info('/data/w_ice_1km');
 ```
 
+## Embedded manifest (Iceberg)
+
+Every data file carries the cell manifest in its Parquet footer under `geosquare.manifest`,
+for readers of single files (the geosquare-v2 Python `read_cell_dataset` requires it in flat
+folders). An Iceberg table also has it as the table property of the same name, and this
+extension, DuckDB `iceberg_scan` and pyiceberg read it from there. In a wide table the embedded
+copy is a large part of every small file's footer (38.7 KB of a 78 KB footer for the
+228-column people table), so a new Iceberg table can leave it out:
+
+```sql
+SELECT * FROM write_cell_dataset('SELECT * FROM src', '/data/w_ice_lean', layout := 'iceberg',
+  partition_level := 7, value_semantics := 'COUNT', embed_manifest := false);
+```
+
+The choice is recorded in the table property `geosquare.embed-manifest` (`false`), so appends,
+upserts and `compact_cell_dataset` keep it unless they pass `embed_manifest` themselves; a table
+can hold files of both kinds, and every reader of the extension (any version) reads both.
+Flat and partitioned datasets always embed it (`embed_manifest := false` is refused there).
+Default: `true`, as before.
+
+## Parent rules stored with the data
+
+`rollup_level` on a read needs each value column's parent rule (`space_aggregation`) and its
+weight (`space_weight`): COUNT and TOTAL sum and DENSITY is area-weighted by default, every
+other semantics needs a rule. Manifest 1.1 stores them in its value fields. A manifest 1.0
+dataset (and every time cube) stores them in `dataset_info` (`columns.<name>.space_aggregation`
+and `space_weight`; the 1.0 manifest contract has no key for them), set at write time or later:
+
+```sql
+SELECT * FROM write_cell_dataset('SELECT *, (packed_id % 7)::DOUBLE AS score FROM src', '/data/w_rules',
+  layout := 'iceberg', partition_level := 7,
+  value_semantics := '{"population": "COUNT", "workers": "COUNT", "score": "MEASUREMENT"}',
+  space_aggregation := '{"score": "weighted_mean"}', space_weight := '{"score": "population"}');
+
+-- no rule parameters needed any more
+SELECT gid, population, score FROM read_cell_dataset('/data/w_rules', rollup_level := 9) LIMIT 3;
+
+-- change it later (no data rewrite)
+SELECT * FROM update_cell_metadata('/data/w_rules', space_aggregation := '{"score": "max"}');
+SELECT dataset_info->'columns'->'score' FROM cell_dataset_info('/data/w_rules');
+```
+
+Rules are checked against the semantics (the table under "Parent rules" in
+[manifest-1.1.md](manifest-1.1.md)); a weight must be `area` or a COUNT / TOTAL column. A rule
+given in the query (`rollup_rule`, `space_weight`) still wins. Without `rollup_level` at write
+time `space_aggregation` used to be refused for 1.0; with `rollup_level` it is used for the
+write-time roll-up and stored too. Older builds read these datasets but do not see the stored
+rules.
+
 ## Compact a dataset
 
 `compact_cell_dataset(path, partition_level := <current>)` rewrites a dataset in place with

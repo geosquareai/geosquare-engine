@@ -21,6 +21,7 @@ mod metadata;
 mod polyfill;
 mod raster;
 mod registry;
+mod rows;
 mod sql;
 mod storage;
 mod tables;
@@ -127,6 +128,7 @@ unsafe fn register_dataset_functions(
         ];
         read_params.extend(boundary_params);
         let r = (|| -> Result<(), Box<dyn Error>> {
+            rows::register_function(con)?;
             sql::register(
                 con,
                 "read_cell_dataset",
@@ -152,6 +154,11 @@ unsafe fn register_dataset_functions(
                 ("rollup_level", Int),
                 ("rollup_rule", Text),
                 ("space_weight", Text),
+                ("cells", IntList),
+                ("v1_gids", TextList),
+                ("downscale_level", Int),
+                ("downscale_rule", Text),
+                ("time_join", Text),
             ]);
             q.extend(time_params);
             q.extend(boundary_params);
@@ -212,7 +219,9 @@ unsafe fn register_dataset_functions(
                 ("period_end", Text),
                 ("time_chunk", Text),
                 ("time_aggregation", Text),
+                ("default_period", Text),
                 ("compact_extent", Bool),
+                ("embed_manifest", Bool),
                 ("s3_region", Text),
                 ("s3_endpoint", Text),
                 ("s3_url_style", Text),
@@ -334,6 +343,10 @@ unsafe fn register_dataset_functions(
                 ("source", Text),
                 ("coverage", Text),
                 ("notes", Text),
+                ("space_aggregation", Text),
+                ("space_weight", Text),
+                ("time_aggregation", Text),
+                ("default_period", Text),
                 ("s3_region", Text),
                 ("s3_endpoint", Text),
                 ("s3_url_style", Text),

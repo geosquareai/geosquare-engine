@@ -105,7 +105,7 @@ impl Grain {
     }
 
     /// Length of a period in seconds when fixed (day, hour); None for months and years.
-    fn fixed_seconds(&self) -> Option<i64> {
+    pub(crate) fn fixed_seconds(&self) -> Option<i64> {
         match self.kind {
             Kind::Day => Some(86_400),
             Kind::Hour => Some(3_600 * self.bucket.unwrap_or(1) as i64),
@@ -333,8 +333,10 @@ pub fn rollup_sql(col: &str, from: &Grain, to: &Grain) -> Result<String, E> {
     })
 }
 
-/// The rule for rolling a field up in time: sum for COUNT and TOTAL, the declared mean, min
-/// or max for MEASUREMENT; CATEGORICAL cannot be rolled up.
+/// The rule for rolling a field up in time: sum for COUNT and TOTAL, the declared mean, min,
+/// max or sum for MEASUREMENT (sum: e.g. rainfall, mean in space but summed over days; an
+/// extension of geosquare-v2, whose time_rollup takes mean, min or max); CATEGORICAL cannot be
+/// rolled up.
 pub fn time_rule(semantics: &str, declared: Option<&str>) -> Result<&'static str, E> {
     match semantics.to_ascii_uppercase().as_str() {
         "COUNT" | "TOTAL" => Ok("sum"),
@@ -342,7 +344,8 @@ pub fn time_rule(semantics: &str, declared: Option<&str>) -> Result<&'static str
             Some("mean") => Ok("mean"),
             Some("min") => Ok("min"),
             Some("max") => Ok("max"),
-            _ => Err("MEASUREMENT needs a declared time_aggregation of mean, min or max".into()),
+            Some("sum") => Ok("sum"),
+            _ => Err("MEASUREMENT needs a declared time_aggregation of mean, min, max or sum".into()),
         },
         other => Err(format!("{other} cannot be rolled up in time").into()),
     }

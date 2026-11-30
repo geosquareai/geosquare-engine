@@ -62,8 +62,14 @@ def same(name, sql, truth):
         assert got == want, (name, L, got[:3], want[:3])
 
 
-same("all", "SELECT count(*), round(sum(rain), 3), min(period), max(period) FROM read_cell_dataset({P})",
+same("all", "SELECT count(*), round(sum(rain), 3), min(period), max(period) FROM read_cell_dataset({P}, period := 'all')",
      "SELECT count(*), round(sum(rain), 3), min(period), max(period) FROM truth")
+# Without a period parameter (and without time_rollup) a read returns the latest period only.
+same("latest by default", "SELECT count(*), round(sum(rain), 3), min(period), max(period) FROM read_cell_dataset({P})",
+     "SELECT count(*), round(sum(rain), 3), min(period), max(period) FROM truth WHERE period = '2026-03-31'")
+same("latest by default (area)",
+     f"SELECT count(*), min(period), max(period) FROM query_cell_dataset({{P}}, geometry := 'POLYGON ((106.79 -6.23, 106.80 -6.23, 106.80 -6.22, 106.79 -6.22, 106.79 -6.23))')",
+     f"SELECT count(*), min(period), max(period) FROM query_cell_dataset({{P}}, geometry := 'POLYGON ((106.79 -6.23, 106.80 -6.23, 106.80 -6.22, 106.79 -6.22, 106.79 -6.23))', period := '2026-03-31')".replace("{P}", "'" + d + "/iceberg'"))
 same("month", "SELECT count(*), round(sum(rain), 3) FROM read_cell_dataset({P}, period := '2026-02')",
      "SELECT count(*), round(sum(rain), 3) FROM truth WHERE period LIKE '2026-02-%'")
 same("day", "SELECT count(*), round(sum(rain), 3) FROM read_cell_dataset({P}, period := '2026-02-03')",
@@ -118,6 +124,7 @@ st = f"{d}/static"
 c.execute("SELECT * FROM write_cell_dataset(?, ?, layout := 'flat', value_semantics := 'COUNT')",
           [f"SELECT packed_id, 1::DOUBLE AS people FROM polygon_to_cells('ID', '{W}', 12)", st]).fetchall()
 fails(f"SELECT * FROM read_cell_dataset('{st}', period := '2026-02')", match="this dataset has no periods")
+assert c.execute(f"SELECT count(*) FROM read_cell_dataset('{st}', period := 'all')").fetchone() == c.execute(f"SELECT count(*) FROM read_cell_dataset('{st}')").fetchone()
 r = c.execute(f"SELECT count(*), count(DISTINCT period), sum(people) FROM query_cell_dataset(['{d}/iceberg', '{st}'], geometry := '{Q}', period := '2026-02')").fetchone()
 assert r == (14952, 28, 14952.0), r
 r = c.execute(f"SELECT count(*), count(DISTINCT period), sum(iceberg__rain - flat__rain) FROM query_cell_dataset(['{d}/iceberg', '{d}/flat'], geometry := '{Q}', period := '2026-02')").fetchone()
@@ -137,9 +144,9 @@ for L in LAYOUTS:
 for L in ("partitioned", "iceberg"):
     q = f"{d}/{L}_compact"
     shutil.copytree(f"{d}/{L}", q)
-    before = c.execute("SELECT count(*), sum(rain), min(period), max(period) FROM read_cell_dataset(?)", [q]).fetchone()
+    before = c.execute("SELECT count(*), sum(rain), min(period), max(period) FROM read_cell_dataset(?, period := 'all')", [q]).fetchone()
     c.execute("SELECT * FROM compact_cell_dataset(?)", [q]).fetchall()
-    assert c.execute("SELECT count(*), sum(rain), min(period), max(period) FROM read_cell_dataset(?)", [q]).fetchone() == before
+    assert c.execute("SELECT count(*), sum(rain), min(period), max(period) FROM read_cell_dataset(?, period := 'all')", [q]).fetchone() == before
     assert c.execute("SELECT period_type, period_start, period_end FROM cell_dataset_info(?)", [q]).fetchone() == ("day", "2026-01-01", "2026-04-01")
 
 # Iceberg append / upsert keyed on (cell, period); the range grows.
@@ -148,7 +155,7 @@ c.execute("SELECT * FROM write_cell_dataset(?, ?, layout := 'iceberg', period_ty
 fails("SELECT * FROM write_cell_dataset(?, ?, layout := 'iceberg', mode := 'append')", [src(3, 7), P], "(cell, period) rows are already in the table")
 c.execute("SELECT * FROM write_cell_dataset(?, ?, layout := 'iceberg', mode := 'append')", [src(5, 9), P]).fetchall()
 c.execute("SELECT * FROM write_cell_dataset(?, ?, layout := 'iceberg', mode := 'upsert')", [src(8, 10, 1000), P]).fetchall()
-r = c.execute("SELECT count(*), count(DISTINCT period), max(period), sum(rain) FILTER (WHERE period >= '2026-01-09') FROM read_cell_dataset(?)", [P]).fetchone()
+r = c.execute("SELECT count(*), count(DISTINCT period), max(period), sum(rain) FILTER (WHERE period >= '2026-01-09') FROM read_cell_dataset(?, period := 'all')", [P]).fetchone()
 want = c.execute(f"SELECT 11914 * 10, 10, '2026-01-10', sum(rain) FROM ({src(8, 10, 1000)})").fetchone()
 assert r == want, (r, want)
 assert c.execute("SELECT period_start, period_end FROM cell_dataset_info(?)", [P]).fetchone() == ("2026-01-01", "2026-01-11")
