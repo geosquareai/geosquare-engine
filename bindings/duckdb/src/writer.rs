@@ -3267,6 +3267,7 @@ fn write_iceberg(
     let version = max_metadata_version(lease, root)?.map_or(0, |v| v + 1);
     let stem = format!("{version:05}-{}", uuid4());
     let meta_rel = format!("metadata/{stem}.metadata.json");
+    crate::iceberg::normalize_defaults(&mut meta);
     store.put(&join(root, &meta_rel), serde_json::to_vec_pretty(&meta)?)?;
     store.put_if(&hint_path, stem.into_bytes(), hint_tag.as_deref())?;
     Ok(vec![vec![
@@ -3431,10 +3432,11 @@ fn alter(
             }
         };
         last_id += 1;
-        fields.push(
-            json!({"id": last_id, "name": name, "required": false, "type": ice,
-                           "initial-default": 0, "write-default": 0}),
-        );
+        // A double / float default must be written as a floating-point JSON number (see
+        // iceberg::normalize_defaults).
+        let zero = if matches!(ice, "double" | "float") { json!(0.0) } else { json!(0) };
+        fields.push(json!({"id": last_id, "name": name, "required": false, "type": ice,
+                           "initial-default": zero, "write-default": zero}));
         added_fields.push((name.clone(), ice));
     }
     let new_sid = schemas
@@ -3529,6 +3531,7 @@ fn alter(
     let version = max_metadata_version(&lease, &root)?.map_or(0, |v| v + 1);
     let stem = format!("{version:05}-{}", uuid4());
     let meta_rel = format!("metadata/{stem}.metadata.json");
+    crate::iceberg::normalize_defaults(&mut meta);
     store.put(&join(&root, &meta_rel), serde_json::to_vec_pretty(&meta)?)?;
     store.put_if(&hint_path, stem.into_bytes(), hint_tag.as_deref())?;
     let n = manifest["value_fields"].as_array().map_or(0, Vec::len);
@@ -3718,6 +3721,7 @@ fn update_metadata(
             let version = max_metadata_version(&lease, &root)?.map_or(0, |v| v + 1);
             let stem = format!("{version:05}-{}", uuid4());
             let meta_rel = format!("metadata/{stem}.metadata.json");
+            crate::iceberg::normalize_defaults(&mut meta);
             store.put(&join(&root, &meta_rel), serde_json::to_vec_pretty(&meta)?)?;
             store.put_if(&hint_path, stem.into_bytes(), hint_tag.as_deref())?;
             let n = manifest["value_fields"].as_array().map_or(0, Vec::len);

@@ -287,6 +287,7 @@ fn expire(
         if &dataset::latest_iceberg_metadata(&lease, &root)?.0 != metadata {
             return Err(format!("{root} changed during expire_snapshots; retry").into());
         }
+        crate::iceberg::normalize_defaults(&mut next);
         store.put(&new_meta, serde_json::to_vec_pretty(&next)?)?;
         store.put_if(&hint_path, stem.into_bytes(), hint_tag.as_deref())?;
         // Data and manifests first, metadata files last.
@@ -441,6 +442,7 @@ fn set_ref(
     let version = writer::max_metadata_version(&lease, &root)?.map_or(0, |v| v + 1);
     let stem = format!("{version:05}-{}", writer::uuid4());
     let meta_path = join(&root, &format!("metadata/{stem}.metadata.json"));
+    crate::iceberg::normalize_defaults(&mut meta);
     store.put(&meta_path, serde_json::to_vec_pretty(&meta)?)?;
     store.put_if(&hint_path, stem.into_bytes(), hint_tag.as_deref())?;
     Ok(row(id.or(removed), &meta_path))
