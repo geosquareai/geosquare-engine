@@ -344,9 +344,11 @@ fn parse_inner(p: &Params, manifest: Option<&Json>, static_ok: bool, coarsen_lab
             return Err(format!("{name} {label:?} is finer than the dataset's {} periods", grain.spec()).into());
         }
         if g != grain && !nests(&grain, &g) {
+            // Name the week first: "week periods do not nest in month periods".
+            let (f, k) = if g.kind == Kind::Week { (&g, &grain) } else { (&grain, &g) };
             return Err(format!(
                 "{name} {label:?}: {}; select the cube's {} periods with {} labels",
-                nest_error(&grain, &g),
+                nest_error(f, k),
                 grain.spec(),
                 grain.name()
             )
