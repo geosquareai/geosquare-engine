@@ -14,6 +14,10 @@ Each build runs in its own process (an extension name loads once per process).
    a period (latest period now, the whole cube before), is checked separately.
 2. Tables written by this build with each new write option (embed_manifest := false,
    default_period, stored space rules, time_aggregation sum) read on the other build.
+3. The 0.3.0 options (week and quarter cubes, period_bounds, vintages, snapshot tags, governance
+   and gsq.* properties on 1.0 datasets, refresh 'quarterly', float column defaults of alter):
+   what the other build can read, and what its writes do to such tables. Printed as a table;
+   the reads that must keep working are asserted, as are the documented refusals.
 """
 import json, os, subprocess, sys, tempfile
 
@@ -88,6 +92,12 @@ out = {}
 if mode == "write":
     for name, (query, opts) in payload.items():
         c.execute(f"SELECT * FROM write_cell_dataset($${query}$$, '{root}/{name}', {opts})").fetchall()
+elif mode == "sql":
+    for label, sql in payload:
+        try:
+            out[label] = {"rows": [[str(v) for v in r] for r in c.execute(sql).fetchall()]}
+        except Exception as e:
+            out[label] = {"error": str(e).split("\n")[0]}
 else:
     for label, sql, ordered in payload:
         try:
@@ -163,5 +173,98 @@ limits = [
 ]
 old_l, new_l = run(old_ext, n, "read", limits), run(new_ext, n, "read", limits)
 assert "error" not in new_l["cube_new sum rollup"] and "error" not in new_l["stored rule rollup"], new_l
+
+# 3. the 0.3.0 options on the other build
+WEEK = f"""SELECT packed_id, strftime(DATE '2026-01-05' + INTERVAL (7 * i) DAY, '%G-W%V') AS period, (packed_id % 11 + i)::DOUBLE AS rain
+  FROM polygon_to_cells('ID', '{A}', 12), range(4) t(i)"""
+QUART = f"SELECT packed_id, '2026-Q' || (i + 1)::VARCHAR AS period, (packed_id % 11 + i)::DOUBLE AS rain FROM polygon_to_cells('ID', '{A}', 12), range(3) t(i)"
+VINT = CUBE.replace("AS storms", "AS storms, DATE '2026-02-01' AS vintage_date")
+GOV = "owner := 'data team', license := 'S0', share_policy := 'internal', refresh := 'quarterly', properties := '{\"gsq.card_version\": \"3\"}'"
+V3 = {
+    "c_week": (WEEK, "layout := 'iceberg', partition_level := 9, period_type := 'week', value_semantics := 'MEASUREMENT', time_aggregation := 'mean'"),
+    "c_quarter": (QUART, "layout := 'partitioned', partition_level := 9, period_type := 'quarter', value_semantics := 'MEASUREMENT', time_aggregation := 'mean'"),
+    "c_bounds": (CUBE, f"layout := 'iceberg', partition_level := 9, period_type := 'day', value_semantics := '{CSEM}', time_aggregation := 'mean', period_bounds := true"),
+    "c_bounds_flat": (CUBE, f"layout := 'flat', period_type := 'day', value_semantics := '{CSEM}', time_aggregation := 'mean', period_bounds := true"),
+    "c_vint": (VINT, f"layout := 'iceberg', partition_level := 9, period_type := 'day', value_semantics := '{CSEM}', time_aggregation := 'mean', vintages := true"),
+    "gov_ice": (SRC, f"layout := 'iceberg', partition_level := 9, value_semantics := '{SEM}', {GOV}"),
+    "gov_flat": (SRC, f"layout := 'flat', value_semantics := '{SEM}', {GOV}"),
+    "gov_11": (SRC, f"layout := 'iceberg', partition_level := 9, value_semantics := '{SEM}', manifest_version := '1.1', {GOV}"),
+    "tagged": (SRC, f"layout := 'iceberg', partition_level := 9, value_semantics := '{SEM}'"),
+    "altered": (SRC, f"layout := 'iceberg', partition_level := 9, value_semantics := '{SEM}'"),
+    "tagged2": (SRC, f"layout := 'iceberg', partition_level := 9, value_semantics := '{SEM}'"),
+}
+v3 = f"{d}/v3"
+os.makedirs(v3)
+run(new_ext, v3, "write", V3)
+second = CUBE.replace("AS storms", "AS storms, DATE '2026-03-01' AS vintage_date").replace("+ p.i AS rain", "+ p.i + 100 AS rain")
+run(new_ext, v3, "sql", [
+    ("vint2", f"SELECT * FROM write_cell_dataset($${second}$$, '{v3}/c_vint', layout := 'iceberg', mode := 'append')"),
+    ("tag", f"SELECT * FROM tag_cell_dataset('{v3}/tagged', tag := 'release-1')"),
+    ("tag2", f"SELECT * FROM tag_cell_dataset('{v3}/tagged2', tag := 'release-1')"),
+    ("over2", f"SELECT * FROM write_cell_dataset($$SELECT packed_id, people * 2 AS people, score FROM read_cell_dataset('{v3}/tagged2')$$, '{v3}/tagged2', layout := 'iceberg', mode := 'overwrite')"),
+    ("over", f"SELECT * FROM write_cell_dataset($$SELECT packed_id, people * 2 AS people, score FROM read_cell_dataset('{v3}/tagged')$$, '{v3}/tagged', layout := 'iceberg', mode := 'overwrite')"),
+    ("alter", f"SELECT * FROM alter_cell_dataset('{v3}/altered', add_columns := '{{\"weight\": \"DOUBLE\"}}')"),
+])
+reads = [
+    ("week read", f"SELECT count(*), sum(rain) FROM read_cell_dataset('{v3}/c_week', period := 'all')", True),
+    ("quarter read", f"SELECT count(*), sum(rain) FROM read_cell_dataset('{v3}/c_quarter', period := 'all')", True),
+    ("bounds read day", f"SELECT count(*), sum(rain) FROM read_cell_dataset('{v3}/c_bounds', period := '2026-01-02')", True),
+    ("bounds area", f"SELECT count(*), sum(rain * coverage_ratio) FROM query_cell_dataset('{v3}/c_bounds', geometry := '{Q}', period_from := '2026-01-02', period_to := '2026-01-04')", True),
+    ("bounds rollup", f"SELECT count(*), sum(rain), sum(storms) FROM read_cell_dataset('{v3}/c_bounds', time_rollup := 'month')", True),
+    ("bounds flat read", f"SELECT count(*), sum(rain) FROM read_cell_dataset('{v3}/c_bounds_flat', period := '2026-01-03')", True),
+    ("bounds columns", f"SELECT list(column_name ORDER BY column_name) FROM (DESCRIBE SELECT * FROM read_cell_dataset('{v3}/c_bounds'))", True),
+    ("bounds validate", f"SELECT bool_and(ok) FROM validate_cell_dataset('{v3}/c_bounds')", True),
+    ("vintages bare read", f"SELECT count(*), count(DISTINCT packed_id), sum(rain) FROM read_cell_dataset('{v3}/c_vint')", True),
+    ("vintages day", f"SELECT count(*), sum(rain) FROM read_cell_dataset('{v3}/c_vint', period := '2026-01-02')", True),
+    ("vintages validate", f"SELECT bool_and(ok) FROM validate_cell_dataset('{v3}/c_vint')", True),
+    ("gov iceberg read", f"SELECT count(*), sum(people) FROM read_cell_dataset('{v3}/gov_ice')", True),
+    ("gov flat read", f"SELECT count(*), sum(people) FROM read_cell_dataset('{v3}/gov_flat')", True),
+    ("gov flat validate", f"SELECT bool_and(ok) FROM validate_cell_dataset('{v3}/gov_flat')", True),
+    ("gov info", f"SELECT title, row_count FROM cell_dataset_info('{v3}/gov_flat')", True),
+    ("1.1 quarterly read", f"SELECT count(*), sum(people) FROM read_cell_dataset('{v3}/gov_11')", True),
+    ("1.1 quarterly validate", f"SELECT bool_and(ok) FROM validate_cell_dataset('{v3}/gov_11')", True),
+    ("tagged read", f"SELECT count(*), sum(people) FROM read_cell_dataset('{v3}/tagged')", True),
+    ("altered read", f"SELECT count(*), sum(people), sum(weight) FROM read_cell_dataset('{v3}/altered')", True),
+    ("altered area", f"SELECT count(*), sum(weight) FROM query_cell_dataset('{v3}/altered', geometry := '{Q}')", True),
+]
+old3, new3 = run(old_ext, v3, "read", reads), run(new_ext, v3, "read", reads)
+# writes of the other build on these tables, then what the new build sees
+more = SRC.replace("106.78", "106.70").replace("106.84 -6.24, 106.84 -6.18", "106.72 -6.24, 106.72 -6.18")
+old_w = run(old_ext, v3, "sql", [
+    ("append to tagged", f"SELECT * FROM write_cell_dataset($${more}$$, '{v3}/tagged', layout := 'iceberg', mode := 'append')"),
+    ("append to gov", f"SELECT * FROM write_cell_dataset($${more}$$, '{v3}/gov_ice', layout := 'iceberg', mode := 'append')"),
+    ("append to bounds cube", f"SELECT * FROM write_cell_dataset($${CUBE.replace('range(5)', 'range(5, 6)')}$$, '{v3}/c_bounds', layout := 'iceberg', mode := 'append')"),
+    ("append vintage", f"SELECT * FROM write_cell_dataset($${VINT.replace('2026-02-01', '2026-04-01')}$$, '{v3}/c_vint', layout := 'iceberg', mode := 'append')"),
+    ("expire on tagged table", f"SELECT snapshots_expired FROM expire_snapshots('{v3}/tagged2', retain_last := 1, dry_run := false)"),
+])
+after = run(new_ext, v3, "sql", [
+    ("tags after other-build append", f"SELECT list(t) FROM (SELECT unnest(tags) AS t FROM cell_dataset_snapshots('{v3}/tagged'))"),
+    ("tag read after other-build append", f"SELECT count(*) FROM read_cell_dataset('{v3}/tagged', snapshot_tag := 'release-1')"),
+    ("gov after other-build append", f"SELECT owner, properties FROM cell_dataset_info('{v3}/gov_ice')"),
+    ("tags after other-build expire", f"SELECT list(t) FROM (SELECT unnest(tags) AS t FROM cell_dataset_snapshots('{v3}/tagged2'))"),
+    ("snapshots after other-build expire", f"SELECT count(*) FROM cell_dataset_snapshots('{v3}/tagged2')"),
+])
+print(f"\n0.3.0 options read by the other build ({os.path.dirname(old_ext)}):")
+for label, _, _ in reads:
+    o, n = old3[label], new3[label]
+    same_rows = "error" not in o and o.get("rows") == n.get("rows")
+    print(f"  {label:24s} other: {('same rows' if same_rows else o.get('error', o.get('rows')))!s:.110}")
+for label, r in old_w.items():
+    print(f"  other build {label:28s}: {r.get('error', 'ok')[:110]}")
+for label, r in after.items():
+    print(f"  new build, {label:30s}: {r.get('error', r.get('rows'))}")
+must_read = ["bounds read day", "bounds area", "bounds flat read", "gov iceberg read", "gov flat read",
+             "gov flat validate", "gov info", "1.1 quarterly read", "1.1 quarterly validate", "tagged read", "altered read", "altered area"]
+for label in must_read:
+    assert "error" not in old3[label] and old3[label] == new3[label], (label, old3[label], new3[label])
+for label in ("week read", "quarter read"):     # new period types: refused by the other build
+    assert "unknown period_type" in old3[label].get("error", ""), (label, old3[label])
+assert "error" in old_w["append to bounds cube"], old_w   # the other build cannot append without the bounds columns
+# documented limits of the other build: its time_rollup groups by the bounds too (one row per day),
+# it does not pick a vintage, its writes reset the refs (tags) and its expire drops tagged snapshots
+assert old3["bounds rollup"]["rows"][0][0] > new3["bounds rollup"]["rows"][0][0], old3["bounds rollup"]
+assert old3["vintages day"]["rows"][0][0] == 2 * new3["vintages day"]["rows"][0][0], (old3["vintages day"], new3["vintages day"])
+assert after["tags after other-build append"]["rows"] == [["None"]] and after["tags after other-build expire"]["rows"] == [["None"]], after
+assert "error" not in old_w["append to gov"] and "gsq.card_version" in after["gov after other-build append"]["rows"][0][1], (old_w, after)
 print("compat OK:", len(battery(d)) * 2, "existing calls identical on both builds;",
       "other build on new options:", {k: v.get("error", "ok")[:90] for k, v in old_l.items()}, d)
