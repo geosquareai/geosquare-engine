@@ -67,6 +67,25 @@ for layout in ("flat", "partitioned", "iceberg"):
     p = f"{url}/time_{layout}"
     exp[f"time_{layout}_month"] = s(c.execute(f"SELECT count(*), round(sum(rain), 6)::VARCHAR FROM read_cell_dataset('{p}', period := '2026-02')").fetchone())
     exp[f"time_{layout}_query"] = s(c.execute(f"SELECT count(*), round(sum(rain), 6)::VARCHAR FROM query_cell_dataset('{p}', geometry := ?, time_rollup := 'month', period_from := '2026-01-25')", [wkt]).fetchone())
+# 0.3.0: week cubes with period bounds and vintages, quarter / week labels on the day cube, tags
+wsrc = ("SELECT packed_id, strftime(DATE '2026-01-05' + INTERVAL (7 * i) DAY, '%G-W%V') AS period, ((packed_id % 89) + i + v)::DOUBLE AS rain, "
+        "DATE '2026-03-01' + INTERVAL (v) DAY AS vintage_date FROM polygon_to_cells('ID', "
+        "'POLYGON ((106.80 -6.25, 106.90 -6.25, 106.90 -6.15, 106.80 -6.15, 106.80 -6.25))', 12), range(8) t(i), range(2) u(v)")
+for layout in ("flat", "partitioned", "iceberg"):
+    extra = "" if layout == "flat" else ", partition_level := 7"
+    c.execute(f"SELECT * FROM write_cell_dataset(?, ?, layout := '{layout}', period_type := 'week', value_semantics := 'MEASUREMENT', time_aggregation := 'mean', "
+              f"period_bounds := true, vintages := true{extra})", [wsrc, f"{www}/week_{layout}"]).fetchall()
+c.execute(f"SELECT * FROM write_cell_dataset(?, ?, layout := 'iceberg', partition_level := 7, value_semantics := 'COUNT')", [src, f"{www}/tagged"]).fetchall()
+c.execute(f"SELECT * FROM tag_cell_dataset('{www}/tagged', tag := 'release-1')").fetchall()
+c.execute(f"SELECT * FROM write_cell_dataset('SELECT packed_id, population * 2 AS population FROM read_cell_dataset(''{www}/tagged'')', '{www}/tagged', layout := 'iceberg', mode := 'overwrite')").fetchall()
+exp["period_labels_v3"] = s(c.execute("SELECT period_valid('2025-W53', 'week')::VARCHAR, period_rollup('2026-11-19', 'day', 'week'), period_rollup('2026-11', 'month', 'quarter'), strftime(period_interval('2026-W01', 'week')['start'], '%Y-%m-%d'), period_relation('2026-W14', 'week', '2026-Q1', 'quarter')").fetchone())
+for layout in ("flat", "partitioned", "iceberg"):
+    p = f"{url}/week_{layout}"
+    exp[f"week_{layout}_latest"] = s(c.execute(f"SELECT count(*), round(sum(rain), 6)::VARCHAR, min(period), strftime(min(period_start), '%Y-%m-%d'), min(vintage_date)::VARCHAR FROM read_cell_dataset('{p}', period := 'all')").fetchone())
+    exp[f"week_{layout}_asof"] = s(c.execute(f"SELECT count(*), round(sum(rain), 6)::VARCHAR, max(vintage_date)::VARCHAR FROM query_cell_dataset('{p}', geometry := ?, period_from := '2026-W03', vintage_as_of := DATE '2026-03-01')", [wkt]).fetchone())
+    q = f"{url}/time_{layout}"
+    exp[f"time_{layout}_quarter_week"] = s(c.execute(f"SELECT count(*), count(DISTINCT period), round(sum(rain), 6)::VARCHAR FROM read_cell_dataset('{q}', period := '2026-Q1', time_rollup := 'week')").fetchone())
+exp["tagged"] = s(c.execute(f"SELECT count(*), sum(population) FROM read_cell_dataset('{url}/tagged', snapshot_tag := 'release-1')").fetchone() + c.execute(f"SELECT sum(population) FROM read_cell_dataset('{url}/tagged')").fetchone())
 c.execute(f"SELECT * FROM write_compact_set('SELECT gid FROM polygon_to_cells(''ID'', ''POLYGON ((106.80 -6.21, 106.82 -6.21, 106.82 -6.19, 106.80 -6.19, 106.80 -6.21))'', 12)', '{www}/compact', domain_code := 'ID', canonicalize := true)").fetchall()
 exp["parity_scalars"] = s(c.execute("SELECT compact_canonicalize(['22', '23', '24', '25', '32'])::VARCHAR, boundary_covers_point('ID', 106.81, -6.21, 'POLYGON ((106.80 -6.22, 106.84 -6.22, 106.84 -6.18, 106.80 -6.18, 106.80 -6.22))')::VARCHAR, round(boundary_coverage('ID', point_to_cell('ID', 106.8401, -6.2, 9).gid, 'POLYGON ((106.80 -6.22, 106.84 -6.22, 106.84 -6.18, 106.80 -6.18, 106.80 -6.22))'), 9)::VARCHAR, len(geometry_to_cells('ID', 'POLYGON ((106.800 -6.210, 106.812 -6.210, 106.812 -6.199, 106.800 -6.199, 106.800 -6.210))', 12))::VARCHAR").fetchone())
 exp["compact_read"] = s(c.execute(f"SELECT count(*), count(DISTINCT level) FROM read_compact_set('{url}/compact')").fetchone() + c.execute(f"SELECT count(*) FROM read_compact_set('{url}/compact', level := 12)").fetchone())
