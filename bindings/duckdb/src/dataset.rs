@@ -516,18 +516,32 @@ fn meta_at_snapshot(meta: &Json, id: i64) -> Json {
     m
 }
 
-/// `snapshot_id := id` or `as_of := timestamp | epoch ms`: read an older Iceberg snapshot
-/// (the newest one at or before `as_of`). Expired snapshots cannot be read.
+/// `snapshot_id := id`, `as_of := timestamp | epoch ms` or `snapshot_tag := 'name'`: read an
+/// older Iceberg snapshot (the newest one at or before `as_of`; the snapshot a tag names).
+/// Expired snapshots cannot be read; tagged ones are never expired.
 pub fn select_snapshot(lease: &Lease, src: &mut Source, p: &Params) -> Result<(), E> {
+    let tag = p.text("snapshot_tag");
     let id = p.int("snapshot_id");
     let as_of = p.text("as_of");
-    if id.is_none() && as_of.is_none() {
+    if id.is_none() && as_of.is_none() && tag.is_none() {
         return Ok(());
     }
+    if [id.is_some(), as_of.is_some(), tag.is_some()].iter().filter(|x| **x).count() > 1 {
+        return Err("pass one of snapshot_id, as_of and snapshot_tag".into());
+    }
     let Layout::Iceberg { metadata } = &src.layout else {
-        return Err("snapshot_id / as_of read older versions of Iceberg tables only".into());
+        return Err("snapshot_id / as_of / snapshot_tag read older versions of Iceberg tables only".into());
     };
     let meta = metadata_json(lease, metadata)?;
+    let id = match &tag {
+        Some(t) => Some(
+            meta.pointer(&format!("/refs/{}", t.replace('~', "~0").replace('/', "~1")))
+                .and_then(|r| r.get("snapshot-id"))
+                .and_then(Json::as_i64)
+                .ok_or_else(|| format!("the table has no tag {t:?} (see cell_dataset_snapshots)"))?,
+        ),
+        None => id,
+    };
     let snaps: Vec<(i64, i64)> = meta
         .get("snapshots")
         .and_then(Json::as_array)
@@ -717,6 +731,18 @@ impl QueryCtx {
     pub fn has_period(&self) -> bool {
         self.time.as_ref().is_some_and(|t| t.has_period())
     }
+
+    /// Whether the rows have column `c` of the period bounds or the knowledge time: from the
+    /// columns read when known, else from the manifest (`period_bounds`, `vintages_kept`).
+    pub fn present_or_flag(&self, c: &str) -> bool {
+        match &self.present {
+            Some(p) => p.iter().any(|x| x == c),
+            None => self.time.as_ref().is_some_and(|t| {
+                (t.bounds && crate::timequery::BOUND_COLUMNS.contains(&c))
+                    || (t.vintage.is_some() && crate::timequery::VINTAGE_COLUMNS.contains(&c))
+            }),
+        }
+    }
 }
 
 /// SQL aggregate of value column `c` by rule, each cell weighted by `w`.
@@ -872,6 +898,9 @@ fn add_rollup(plan: Plan, p: &Params, ctx: &QueryCtx) -> Result<Plan, E> {
             }
         }
     }
+    if ctx.time.as_ref().is_some_and(|t| t.vintage == Some(crate::timequery::Vintage::All)) {
+        return Err("rollup_level needs one vintage per cell and period: use vintage := 'latest' (default) or vintage_as_of, not vintage := 'all'".into());
+    }
     let fields = ctx
         .manifest
         .as_ref()
@@ -931,6 +960,17 @@ fn add_rollup(plan: Plan, p: &Params, ctx: &QueryCtx) -> Result<Plan, E> {
     } else {
         ("", "1", "2")
     };
+    // Period bounds (one period per group, or the span after time_rollup 'all') and the
+    // knowledge time of the cells (newest vintage and write, any revision).
+    let mut period = period.to_string();
+    if ctx.present_or_flag("period_start") && ctx.present_or_flag("period_end") {
+        period.push_str("min(r.period_start) AS period_start, max(r.period_end) AS period_end, ");
+    }
+    if crate::timequery::VINTAGE_COLUMNS.iter().all(|c| ctx.present_or_flag(c)) {
+        aggs.push("max(r.vintage_date) AS vintage_date".into());
+        aggs.push("max(r.ingested_at) AS ingested_at".into());
+        aggs.push("bool_or(r.is_revision) AS is_revision".into());
+    }
     let wrap = |inner: &str| {
         majority_finish(
             &format!(
@@ -1122,7 +1162,7 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
         .iter()
         .map(|o| crate::timequery::out_grain(p, o.src.manifest.as_ref()))
         .collect::<Result<_, _>>()?;
-    if let Some(g) = out.iter().flatten().find(|g| out.iter().flatten().all(|o| crate::timecube::nests(g, o))).filter(|_| asof_join) {
+    if let Some(g) = out.iter().flatten().find(|g| out.iter().flatten().all(|o| crate::timecube::asof_nests(g, o))).filter(|_| asof_join) {
         for (o, og) in opened.iter_mut().zip(&out) {
             o.asof = og.is_some_and(|x| x != *g);
         }
@@ -1169,8 +1209,19 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
 
     // Columns per dataset; clashing names are prefixed.
     let cols: Vec<Vec<String>> = parts.iter().map(|(_, _, c)| value_columns(c)).collect();
+    // Knowledge time of the cubes that keep vintages (the vintage each row took).
+    let knowledge: Vec<Vec<String>> = parts
+        .iter()
+        .map(|(_, _, c)| {
+            crate::timequery::VINTAGE_COLUMNS
+                .iter()
+                .filter(|k| c.present_or_flag(k))
+                .map(|k| k.to_string())
+                .collect()
+        })
+        .collect();
     let mut count = std::collections::HashMap::<&str, usize>::new();
-    for c in cols.iter().flatten() {
+    for c in cols.iter().flatten().chain(knowledge.iter().flatten()) {
         *count.entry(c.as_str()).or_default() += 1;
     }
     let fill = p.get("fill_nulls").and_then(Param::int).unwrap_or(1) != 0;
@@ -1184,11 +1235,14 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
     let finest_grain = grains
         .iter()
         .flatten()
-        .find(|g| grains.iter().flatten().all(|o| crate::timecube::nests(g, o)))
+        .find(|g| grains.iter().flatten().all(|o| crate::timecube::asof_nests(g, o)))
         .copied();
     if asof_join && grains.iter().flatten().count() > 0 && finest_grain.is_none() {
         return Err("the time cubes' period types do not nest in one another (e.g. 4-hour and 6-hour buckets): roll them up to a common type with time_rollup".into());
     }
+    // Quarter and week labels do not compare in time order with other types' labels: the ASOF
+    // join then compares period starts.
+    let by_start = asof_join && grains.iter().flatten().any(crate::timecube::is_extension);
     let timed: Vec<bool> = grains.iter().map(Option::is_some).collect();
     // Default (time_join := 'exact'): every cube joins on equal period labels, as before.
     let coarse: Vec<bool> = grains.iter().map(|g| asof_join && g.is_some() && *g != finest_grain).collect();
@@ -1209,6 +1263,17 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
     ];
     if any_timed {
         select.push(format!("{} AS period", coalesce(base_periods.clone())));
+        // Period bounds of the base cubes that store them.
+        let bounded: Vec<usize> = base
+            .iter()
+            .copied()
+            .filter(|i| timed[*i] && parts[*i].2.present_or_flag(crate::timequery::BOUND_COLUMNS[0]))
+            .collect();
+        if !bounded.is_empty() {
+            for c in crate::timequery::BOUND_COLUMNS {
+                select.push(format!("{} AS {c}", coalesce(bounded.iter().map(|i| format!("t{i}.{c}")).collect())));
+            }
+        }
     }
     let names: Vec<String> = parts.iter().map(|(p, _, _)| dataset_alias(p)).collect();
     let aliases: Vec<String> = names
@@ -1237,6 +1302,10 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
             select.push(format!("{v} AS {}", sql::ident(&out)));
             out_cols.push((out, is_additive(semantics_of(ctx.manifest.as_ref(), c).as_deref())));
         }
+        for c in &knowledge[i] {
+            let out = if count[c.as_str()] > 1 { format!("{alias}__{c}") } else { c.clone() };
+            select.push(format!("t{i}.{} AS {}", sql::ident(c), sql::ident(&out)));
+        }
     }
     if rollup {
         let items: Vec<String> = (0..n).map(|i| format!("t{i}.cell_count")).collect();
@@ -1259,12 +1328,25 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
             from.push_str(&format!(" FULL JOIN ({}) AS t{i} ON t{i}.{key} = {on}{on_period}", sqls[i]));
         }
         for i in (0..n).filter(|i| coarse[*i]) {
-            from.push_str(&format!(
-                " ASOF LEFT JOIN ({}) AS t{i} ON t{i}.{key} = {} AND {} >= t{i}.period",
-                sqls[i],
-                base_col(key),
-                coalesce(base_periods.clone())
-            ));
+            if by_start {
+                let (fine, own) = (finest_grain.map(|g| g.spec()).unwrap_or_default(), grains[i].map(|g| g.spec()).unwrap_or_default());
+                from.push_str(&format!(
+                    " ASOF LEFT JOIN (SELECT *, period_interval(period, {}).start AS gs_pstart FROM ({})) AS t{i} \
+                     ON t{i}.{key} = {} AND period_interval({}, {}).start >= t{i}.gs_pstart",
+                    lit(&own),
+                    sqls[i],
+                    base_col(key),
+                    coalesce(base_periods.clone()),
+                    lit(&fine)
+                ));
+            } else {
+                from.push_str(&format!(
+                    " ASOF LEFT JOIN ({}) AS t{i} ON t{i}.{key} = {} AND {} >= t{i}.period",
+                    sqls[i],
+                    base_col(key),
+                    coalesce(base_periods.clone())
+                ));
+            }
         }
         let order = if any_timed { "1, 3" } else { "1" };
         format!("SELECT {} FROM {from} ORDER BY {order}", select.join(", "))
@@ -2073,9 +2155,46 @@ fn slit(v: Option<&Json>) -> String {
     }
 }
 
+/// The governance of a dataset: the manifest 1.1 `governance` block, else the one kept in
+/// dataset_info (manifest 1.0 datasets and time cubes).
+pub fn governance_of(m: &Json, info: &Json) -> Json {
+    m.get("governance")
+        .filter(|g| g.is_object())
+        .or_else(|| info.get("governance").filter(|g| g.is_object()))
+        .cloned()
+        .unwrap_or(Json::Null)
+}
+
+/// Free table properties (`gsq.*`): Iceberg table properties, else dataset_info.properties.
+pub fn properties_of(lease: &Lease, src: &Source, info: &Json) -> Result<Json, E> {
+    Ok(match &src.layout {
+        Layout::Iceberg { metadata } => {
+            let meta = metadata_json(lease, metadata)?;
+            let map: serde_json::Map<String, Json> = meta
+                .get("properties")
+                .and_then(Json::as_object)
+                .into_iter()
+                .flatten()
+                .filter(|(k, _)| k.starts_with(crate::metadata::PROPERTY_PREFIX))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            Json::Object(map)
+        }
+        _ => info.get("properties").filter(|v| v.is_object()).cloned().unwrap_or_else(|| serde_json::json!({})),
+    })
+}
+
 /// cell_dataset_info(path): one row with the dataset's identity and descriptive metadata.
 pub fn plan_info(p: &Params) -> Result<Plan, E> {
     let (src, m, info) = describe_dataset(p)?;
+    let lease = sql::lease()?;
+    let gov = governance_of(&m, &info);
+    let props = properties_of(&lease, &src, &info)?;
+    let flag = |k: &str| match m.get(k).and_then(Json::as_bool) {
+        Some(true) => "true",
+        _ if crate::timequery::grain_of(Some(&m)).ok().flatten().is_some() => "false",
+        _ => "NULL::BOOLEAN",
+    };
     let layout = match src.layout {
         Layout::Flat => "flat",
         Layout::Partitioned(_) => "partitioned",
@@ -2090,7 +2209,9 @@ pub fn plan_info(p: &Params) -> Result<Plan, E> {
          {} AS title, {} AS description, {} AS data_period, {} AS data_version, \
          {} AS source, {} AS coverage, {} AS provenance, {} AS manifest, {} AS dataset_info, \
          {} AS dataset_type, {} AS period_type, {} AS period_start, {} AS period_end, \
-         {} AS default_period, {} AS resolved_default_period",
+         {} AS default_period, {} AS resolved_default_period, \
+         {} AS owner, {} AS source_name, {} AS license, {} AS share_policy, {} AS refresh, \
+         {} AS properties, {} AS period_bounds, {} AS vintages_kept",
         lit(&src.root),
         lit(layout),
         slit(m.get("domain_code")),
@@ -2118,6 +2239,14 @@ pub fn plan_info(p: &Params) -> Result<Plan, E> {
             Some(d) => lit(&d),
             None => "NULL::VARCHAR".into(),
         },
+        slit(gov.get("owner")),
+        slit(gov.get("source_name")),
+        slit(gov.get("license")),
+        slit(gov.get("share_policy")),
+        slit(gov.get("refresh")),
+        jlit(&props),
+        flag("period_bounds"),
+        flag("vintages_kept"),
     )))
 }
 

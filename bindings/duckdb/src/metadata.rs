@@ -12,6 +12,8 @@ use serde_json::{json, Map, Value as Json};
 
 pub const INFO_KEY: &str = "geosquare.dataset_info";
 pub const INFO_FILE: &str = "dataset_info.json";
+/// Prefix of the free table properties (`update_cell_metadata(path, properties := ...)`).
+pub const PROPERTY_PREFIX: &str = "gsq.";
 
 /// Per-column text: one value for every value column, or `{column or pattern: value}`
 /// where a pattern may use `*` (e.g. `{"people_*": "persons"}`; exact names win).
@@ -104,6 +106,44 @@ pub struct Extra {
     pub space_aggregation: PerColumn,
     /// Weight of the parent rule (`area` or a COUNT / TOTAL column), stored like the rule.
     pub space_weight: PerColumn,
+    /// Governance given (`owner`, `source_name`, `license`, `share_policy`, `refresh`): a
+    /// manifest 1.1 dataset keeps it in its `governance` block, every other dataset (1.0, time
+    /// cubes) in `dataset_info.governance`.
+    pub governance: Map<String, Json>,
+    /// Free table properties given (`properties := '{"gsq.key": "value"}'`), keys under
+    /// PROPERTY_PREFIX; a JSON null removes the property. Iceberg keeps them as table properties,
+    /// folders in `dataset_info.properties`.
+    pub properties: Map<String, Json>,
+}
+
+/// Keys of the governance block.
+pub const GOVERNANCE_KEYS: [&str; 5] = ["owner", "source_name", "license", "share_policy", "refresh"];
+
+/// `properties := '{"gsq.card_version": "3", ...}'`: keys must start with `gsq.`; values are
+/// text (numbers and booleans are written as text, as Iceberg properties are strings) or null
+/// (remove the property).
+pub fn parse_properties(text: Option<String>) -> Result<Map<String, Json>, E> {
+    let Some(t) = text else { return Ok(Map::new()) };
+    let Ok(Json::Object(m)) = serde_json::from_str::<Json>(&t) else {
+        return Err("properties must be a JSON object {\"gsq.<name>\": \"value\"}".into());
+    };
+    let mut out = Map::new();
+    for (k, v) in m {
+        if !k.starts_with(PROPERTY_PREFIX) || k.len() == PROPERTY_PREFIX.len() {
+            return Err(format!(
+                "property {k:?}: free table properties must start with {PROPERTY_PREFIX:?} (e.g. \"gsq.card_version\"); other keys are the engine's"
+            )
+            .into());
+        }
+        let v = match v {
+            Json::String(_) | Json::Null => v,
+            Json::Number(n) => Json::String(n.to_string()),
+            Json::Bool(b) => Json::String(b.to_string()),
+            _ => return Err(format!("property {k:?}: the value must be text, a number, a boolean or null").into()),
+        };
+        out.insert(k, v);
+    }
+    Ok(out)
 }
 
 fn object(text: Option<String>, what: &str) -> Result<Option<Map<String, Json>>, E> {
@@ -130,6 +170,11 @@ impl Extra {
             notes: p.text("notes"),
             space_aggregation: PerColumn::parse(p.text("space_aggregation"), "space_aggregation")?,
             space_weight: PerColumn::parse(p.text("space_weight"), "space_weight")?,
+            governance: GOVERNANCE_KEYS
+                .iter()
+                .filter_map(|k| p.text(k).map(|v| (k.to_string(), Json::String(v))))
+                .collect(),
+            properties: parse_properties(p.text("properties"))?,
         })
     }
 
@@ -145,6 +190,8 @@ impl Extra {
             && self.notes.is_none()
             && self.space_aggregation.is_empty()
             && self.space_weight.is_empty()
+            && self.governance.is_empty()
+            && self.properties.is_empty()
     }
 }
 
@@ -338,7 +385,31 @@ pub fn info(prev: Option<&Json>, manifest: &Json, e: &Extra) -> Json {
         }
     }
     out["columns"] = Json::Object(columns);
+    // Governance of datasets whose manifest has no place for it (1.0, time cubes).
+    if !is_v11(manifest) && !e.governance.is_empty() {
+        let mut g = out.get("governance").and_then(Json::as_object).cloned().unwrap_or_default();
+        for (k, v) in &e.governance {
+            g.insert(k.clone(), v.clone());
+        }
+        out["governance"] = Json::Object(g);
+    }
     out
+}
+
+/// `dataset_info.properties` of a folder dataset with `e.properties` applied (null removes).
+pub fn info_properties(info: &mut Json, e: &Extra) {
+    if e.properties.is_empty() || !info.is_object() {
+        return;
+    }
+    let mut p = info.get("properties").and_then(Json::as_object).cloned().unwrap_or_default();
+    for (k, v) in &e.properties {
+        if v.is_null() {
+            p.remove(k);
+        } else {
+            p.insert(k.clone(), v.clone());
+        }
+    }
+    info["properties"] = Json::Object(p);
 }
 
 /// Set each field's `doc` in an Iceberg schema from the dataset_info column descriptions.

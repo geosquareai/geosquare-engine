@@ -6,9 +6,21 @@
 //! column: `period >= from AND period < to`. Data files carry their period bounds (Iceberg
 //! manifest metrics) or their period chunk in the file name (partitioned), and are skipped
 //! when they cannot hold a period of the range.
+//!
+//! The `quarter` and `week` labels (`2026-Q4`, `2026-W47`) are not prefixes of the months or
+//! days inside them: a coarser label read against such a cube, or a quarter or week label read
+//! against a finer cube, is turned into a range of the cube's own labels first.
+//!
+//! Cubes written with `period_bounds := true` carry `period_start` / `period_end`; cubes written
+//! with `vintages := true` keep every vintage of a (cell, period) (`vintage_date`, `ingested_at`,
+//! `is_revision`). A read picks one vintage per (cell, period) (`vintage := 'latest'`, the
+//! default, or `vintage_as_of := DATE`) unless it asks for `vintage := 'all'`.
 
 use crate::sql::{self, lit, Plan, Params, E};
-use crate::timecube::{interval, label_at, next_label, nests, parse_label, rollup_sql, time_rule, Grain};
+use crate::timecube::{
+    interval, is_extension, label_containing, nest_error, nests, next_label, parse_label, rank, rollup_sql,
+    time_rule, Grain, Kind,
+};
 
 impl TimeQuery {
     /// Period type of the rows the read returns (after `time_rollup`); None without periods.
@@ -35,18 +47,38 @@ pub fn grain_of(manifest: Option<&Json>) -> Result<Option<Grain>, E> {
     .map(Some)
 }
 
-/// The grain of a label written at any period type, from its length (hours as 1-hour buckets).
+/// The grain of a label written at any period type, from its form (hours as 1-hour buckets).
 fn label_grain(label: &str) -> Result<Grain, E> {
     match label.len() {
         4 => Grain::new("year", None),
+        7 if label.as_bytes()[5] == b'Q' => Grain::new("quarter", None),
         7 => Grain::new("month", None),
+        8 => Grain::new("week", None),
         10 => Grain::new("day", None),
         13 => Grain::new("hour", Some(1)),
-        _ => Err(format!("{label:?} is not a period label (YYYY, YYYY-MM, YYYY-MM-DD or YYYY-MM-DDTHH)").into()),
+        _ => Err(format!(
+            "{label:?} is not a period label (YYYY, YYYY-Qn, YYYY-MM, YYYY-Www, YYYY-MM-DD or YYYY-MM-DDTHH)"
+        )
+        .into()),
     }
 }
 
-/// Check a label of any period type (YYYY, YYYY-MM, YYYY-MM-DD or YYYY-MM-DDTHH).
+/// The grain of `label` read against a cube of `cube`: the cube's own grain (with its hour
+/// bucket) when the label is of the cube's type.
+fn grain_against(label: &str, cube: &Grain) -> Result<Grain, E> {
+    let g = label_grain(label)?;
+    Ok(if g.kind == cube.kind { *cube } else { g })
+}
+
+/// `[from, to)` of a coarser `label` (of grain `g`) as labels of the cube grain `cube`, which
+/// nests in `g` exactly (so both ends are period starts of the cube).
+fn as_cube_range(label: &str, g: &Grain, cube: &Grain) -> Result<(String, Option<String>), E> {
+    let (start, end) = interval(label, g)?;
+    let to = interval(&label_containing(end, cube), cube).ok().map(|_| label_containing(end, cube));
+    Ok((label_containing(start, cube), to))
+}
+
+/// Check a label of any period type (YYYY, YYYY-Qn, YYYY-MM, YYYY-Www, YYYY-MM-DD or YYYY-MM-DDTHH).
 pub fn check_any_label(label: &str) -> Result<(), E> {
     parse_label(label, &label_grain(label)?).map(|_| ())
 }
@@ -98,6 +130,68 @@ pub struct TimeQuery {
     /// Target grain of `time_rollup`; `Some(None)` is `time_rollup := 'all'`.
     pub rollup: Option<Option<Grain>>,
     pub rule: Option<String>,
+    /// The cube stores `period_start` / `period_end` (`period_bounds` in the manifest).
+    pub bounds: bool,
+    /// Which vintages a cube that keeps them (`vintages_kept`) returns; None for other cubes.
+    pub vintage: Option<Vintage>,
+    /// No period parameter, no stored default and `vintage_as_of`: the read returns the latest
+    /// period visible as of that date among the rows it covers (resolved in SQL).
+    pub default_visible: bool,
+}
+
+/// Vintage selection of a read of a cube that keeps vintages.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Vintage {
+    /// One row per (cell, period): the newest vintage (`vintage := 'latest'`, the default).
+    Latest,
+    /// Every stored vintage (`vintage := 'all'`).
+    All,
+    /// One row per (cell, period): the newest vintage with `vintage_date` not after the date.
+    AsOf(String),
+}
+
+/// Columns a cube with period bounds adds next to `period`.
+pub const BOUND_COLUMNS: [&str; 2] = ["period_start", "period_end"];
+/// Columns a cube that keeps vintages adds (`vintage_date` is part of the row key).
+pub const VINTAGE_COLUMNS: [&str; 3] = ["vintage_date", "ingested_at", "is_revision"];
+
+/// Whether a time cube manifest says its rows carry `period_start` / `period_end`.
+pub fn has_bounds(manifest: Option<&Json>) -> bool {
+    manifest.and_then(|m| m.get("period_bounds")).and_then(Json::as_bool) == Some(true)
+}
+
+/// Whether a time cube manifest says the cube keeps vintages (`vintages_kept`).
+pub fn keeps_vintages(manifest: Option<&Json>) -> bool {
+    manifest.and_then(|m| m.get("vintages_kept")).and_then(Json::as_bool) == Some(true)
+}
+
+/// A `YYYY-MM-DD` date (as `vintage_date` / `vintage_as_of` take it), checked.
+pub fn check_date(name: &str, text: &str) -> Result<String, E> {
+    let t = text.trim();
+    parse_label(t, &Grain::new("day", None)?).map_err(|_| format!("{name} must be a date (YYYY-MM-DD); received {text:?}"))?;
+    Ok(t.to_string())
+}
+
+/// `vintage := 'latest' | 'all'` and `vintage_as_of := DATE` of a read.
+fn vintage_params(p: &Params, keeps: bool, static_ok: bool) -> Result<Option<Vintage>, E> {
+    let word = p.text("vintage").map(|v| v.trim().to_ascii_lowercase());
+    let as_of = p.text("vintage_as_of");
+    match word.as_deref() {
+        None | Some("latest") | Some("all") => {}
+        Some(o) => return Err(format!("vintage must be 'latest' or 'all' (or pass vintage_as_of := DATE); received {o:?}").into()),
+    }
+    if !keeps {
+        if as_of.is_some() && !static_ok {
+            return Err("vintage_as_of is for time cubes that keep vintages (written with vintages := true)".into());
+        }
+        return Ok(None);
+    }
+    Ok(Some(match (word.as_deref(), as_of) {
+        (Some("all"), Some(_)) => return Err("pass vintage := 'all' or vintage_as_of, not both".into()),
+        (Some("all"), None) => Vintage::All,
+        (_, Some(d)) => Vintage::AsOf(check_date("vintage_as_of", &d)?),
+        _ => Vintage::Latest,
+    }))
 }
 
 impl TimeQuery {
@@ -107,7 +201,7 @@ impl TimeQuery {
     }
 }
 
-const PARAMS: [&str; 5] = ["period", "period_from", "period_to", "time_rollup", "time_rule"];
+const PARAMS: [&str; 6] = ["period", "period_from", "period_to", "time_rollup", "time_rule", "vintage_as_of"];
 
 /// The time parameters of a read: `period` (one label, of the dataset's period type or
 /// coarser: '2026-02' is every day of February; 'all' for every period), `period_from`
@@ -194,12 +288,11 @@ pub fn parse_with(p: &Params, manifest: Option<&Json>, static_ok: bool, coarsen:
     if let Some(t) = q.as_mut().filter(|_| asof) {
         if let Some(r) = t.range.as_mut() {
             if let Some(f) = r.from.clone() {
-                let g = if f.len() == t.grain.width() { t.grain } else { label_grain(&f)? };
+                let g = grain_against(&f, &t.grain)?;
                 let (start, _) = interval(&f, &g)?;
                 let prev = start - 1;
-                let prev = g.fixed_seconds().map_or(prev, |s| prev - prev.rem_euclid(s));
                 if prev > 0 {
-                    r.from = Some(label_at(prev, &g));
+                    r.from = Some(label_containing(prev, &g));
                 }
             }
         }
@@ -210,13 +303,16 @@ pub fn parse_with(p: &Params, manifest: Option<&Json>, static_ok: bool, coarsen:
 fn parse_inner(p: &Params, manifest: Option<&Json>, static_ok: bool, coarsen_labels: bool) -> Result<Option<TimeQuery>, E> {
     let all_periods = p.text("period").is_some_and(|l| l.eq_ignore_ascii_case("all"));
     let Some(grain) = grain_of(manifest)? else {
-        // `period := 'all'` is valid on any dataset (internal whole-table reads use it).
+        // `period := 'all'` and `vintage := ...` are valid on any dataset (internal whole-table
+        // reads use them).
         let given = PARAMS.iter().find(|k| p.get(k).is_some() && !(**k == "period" && all_periods));
         if let Some(k) = given.filter(|_| !static_ok) {
             return Err(format!("{k} is for time cubes (cell_time_values); this dataset has no periods").into());
         }
+        vintage_params(p, false, true)?;
         return Ok(None);
     };
+    let vintage = vintage_params(p, keeps_vintages(manifest), static_ok)?;
     // Several datasets: a label finer than this cube's periods becomes the period holding it
     // (`up`: the period after it unless the label starts a period, for exclusive ends).
     let coarsen = |label: Option<String>, up: bool| -> Result<Option<String>, E> {
@@ -225,12 +321,12 @@ fn parse_inner(p: &Params, manifest: Option<&Json>, static_ok: bool, coarsen_lab
             return Ok(Some(l));
         }
         let g = label_grain(&l)?;
-        if g.width() < grain.width() || (g.width() == grain.width() && g == grain) {
+        // A label of the cube's type (hour labels: of its bucket) or of a longer type is kept.
+        if (g.kind == grain.kind && (g.kind != Kind::Hour || g == grain)) || rank(&g) > rank(&grain) {
             return Ok(Some(l));
         }
-        let g = if g.width() == grain.width() { Grain::new("hour", Some(1))? } else { g };
         let start = parse_label(&l, &g)?;
-        let floor = crate::timecube::rollup_label(&l, &g, &grain)?;
+        let floor = label_containing(start, &grain);
         if up && parse_label(&floor, &grain)? != start {
             return Ok(Some(next_label(&floor, &grain)?));
         }
@@ -242,15 +338,25 @@ fn parse_inner(p: &Params, manifest: Option<&Json>, static_ok: bool, coarsen_lab
         coarsen(p.text("period_to"), true)?,
     );
     let check = |name: &str, label: &str| -> Result<Grain, E> {
-        let g = label_grain(label).map_err(|e| format!("{name}: {e}"))?;
-        if g.width() > grain.width() {
+        // A label of the dataset's own type must be one of its periods (hour buckets).
+        let g = grain_against(label, &grain).map_err(|e| format!("{name}: {e}"))?;
+        if g != grain && nests(&g, &grain) {
             return Err(format!("{name} {label:?} is finer than the dataset's {} periods", grain.spec()).into());
         }
-        // A label of the dataset's own type must be one of its periods (hour buckets).
-        let g = if g.width() == grain.width() { grain } else { g };
+        if g != grain && !nests(&grain, &g) {
+            return Err(format!(
+                "{name} {label:?}: {}; select the cube's {} periods with {} labels",
+                nest_error(&grain, &g),
+                grain.spec(),
+                grain.name()
+            )
+            .into());
+        }
         parse_label(label, &g).map_err(|e| format!("{name}: {e}"))?;
         Ok(g)
     };
+    // Quarter and week labels are no prefixes: a coarser label becomes a range of cube labels.
+    let convert = |g: &Grain| g != &grain && (is_extension(g) || is_extension(&grain));
     let range = match (period, period_from, period_to) {
         (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
             return Err("pass period, or period_from / period_to, not both".into())
@@ -258,17 +364,28 @@ fn parse_inner(p: &Params, manifest: Option<&Json>, static_ok: bool, coarsen_lab
         (Some(_), None, None) if all_periods => None,
         (Some(l), None, None) => {
             let g = check("period", &l)?;
-            Some(PeriodRange {
-                to: next_label(&l, &g).ok(),
-                from: Some(l),
-            })
-        }
-        (None, from, to) => {
-            if let Some(f) = &from {
-                check("period_from", f)?;
+            if convert(&g) {
+                let (from, to) = as_cube_range(&l, &g, &grain)?;
+                Some(PeriodRange { from: Some(from), to })
+            } else {
+                Some(PeriodRange {
+                    to: next_label(&l, &g).ok(),
+                    from: Some(l),
+                })
             }
-            if let Some(t) = &to {
-                check("period_to", t)?;
+        }
+        (None, mut from, mut to) => {
+            if let Some(f) = from.clone() {
+                let g = check("period_from", &f)?;
+                if convert(&g) {
+                    from = Some(as_cube_range(&f, &g, &grain)?.0);
+                }
+            }
+            if let Some(t) = to.clone() {
+                let g = check("period_to", &t)?;
+                if convert(&g) {
+                    to = Some(as_cube_range(&t, &g, &grain)?.0);
+                }
             }
             if let (Some(f), Some(t)) = (&from, &to) {
                 if f >= t {
@@ -288,9 +405,10 @@ fn parse_inner(p: &Params, manifest: Option<&Json>, static_ok: bool, coarsen_lab
                 None
             } else if !nests(&grain, &to) {
                 return Err(format!(
-                    "time_rollup {} does not hold whole {} periods: pick a coarser period type that the dataset's periods nest in",
+                    "time_rollup {} does not hold whole {} periods ({}): pick a coarser period type that the dataset's periods nest in",
                     to.spec(),
-                    grain.spec()
+                    grain.spec(),
+                    nest_error(&grain, &to)
                 )
                 .into());
             } else {
@@ -302,16 +420,24 @@ fn parse_inner(p: &Params, manifest: Option<&Json>, static_ok: bool, coarsen_lab
     if rule.is_some() && rollup.is_none() {
         return Err("time_rule needs time_rollup".into());
     }
+    if vintage == Some(Vintage::All) && rollup.is_some() {
+        return Err("time_rollup needs one vintage per cell and period: use vintage := 'latest' (default) or vintage_as_of, not vintage := 'all'".into());
+    }
     // Default, when the read names no period and rolls nothing up: the stored default_period,
-    // else the latest period.
+    // else the latest period (as of vintage_as_of: the latest one visible on that date).
+    let mut default_visible = false;
     let range = match range {
         None if !all_periods && rollup.is_none() => match stored_default(manifest) {
             Some(d) => Some(PeriodRange { to: next_label(&d, &grain).ok(), from: Some(d) }),
+            None if matches!(vintage, Some(Vintage::AsOf(_))) => {
+                default_visible = true;
+                None
+            }
             None => latest_period(manifest, &grain)?,
         },
         r => r,
     };
-    Ok(Some(TimeQuery { grain, range, rollup, rule }))
+    Ok(Some(TimeQuery { grain, range, rollup, rule, bounds: has_bounds(manifest), vintage, default_visible }))
 }
 
 /// The cube's latest period as a range `[latest, period_end)`: the period before the manifest's
@@ -322,19 +448,37 @@ pub fn latest_period(manifest: Option<&Json>, grain: &Grain) -> Result<Option<Pe
         return Ok(None);
     };
     let (start, _) = interval(end, grain).map_err(|e| format!("manifest period_end: {e}"))?;
-    // The instant just before period_end, moved back to the start of its period (hour buckets
-    // must be aligned; years and months are truncated by the label itself).
-    let t = start - 1;
-    let t = grain.fixed_seconds().map_or(t, |s| t - t.rem_euclid(s));
-    let latest = label_at(t, grain);
+    // The period holding the instant just before period_end.
+    let latest = label_containing(start - 1, grain);
     Ok(Some(PeriodRange { from: Some(latest), to: Some(end.to_string()) }))
 }
 
-/// Keep the rows of the period range: `SELECT * FROM (plan) WHERE period ...`.
+/// Keep the rows of the period range (`SELECT * FROM (plan) WHERE period ...`), and of a cube
+/// that keeps vintages the selected vintage per (cell, period).
 pub fn filter(plan: Plan, q: &TimeQuery) -> Plan {
-    let Some(r) = &q.range else { return plan };
-    let cond = r.sql("period");
-    let wrap = |inner: &str| format!("SELECT * FROM ({inner}) WHERE {cond}");
+    let mut conds: Vec<String> = q.range.iter().map(|r| r.sql("period")).collect();
+    if let Some(Vintage::AsOf(d)) = &q.vintage {
+        conds.push(format!("vintage_date <= DATE {}", lit(d)));
+    }
+    let pick = match &q.vintage {
+        Some(Vintage::Latest | Vintage::AsOf(_)) => {
+            " QUALIFY row_number() OVER (PARTITION BY gid, period ORDER BY vintage_date DESC) = 1"
+        }
+        _ => "",
+    };
+    if conds.is_empty() && pick.is_empty() {
+        return plan;
+    }
+    let cond = if conds.is_empty() { "TRUE".to_string() } else { conds.join(" AND ") };
+    let visible = q.default_visible;
+    let wrap = |inner: &str| {
+        let s = format!("SELECT * FROM ({inner}) WHERE {cond}{pick}");
+        if visible {
+            format!("SELECT * FROM ({s}) QUALIFY period = max(period) OVER ()")
+        } else {
+            s
+        }
+    };
     match plan {
         Plan::Query(s) => Plan::Query(wrap(&s)),
         Plan::Typed(s, probe) => Plan::Typed(wrap(&s), probe),
@@ -381,12 +525,35 @@ pub fn rollup(plan: Plan, q: &TimeQuery, manifest: Option<&Json>, present: Optio
         names.push(sql::ident(name));
         aggs.push(format!("{expr} AS {}", sql::ident(name)));
     }
-    let period = match target {
+    let has = |c: &str| match present {
+        Some(p) => p.iter().any(|x| x == c),
+        None => (q.bounds && BOUND_COLUMNS.contains(&c)) || (q.vintage.is_some() && VINTAGE_COLUMNS.contains(&c)),
+    };
+    let mut period = match target {
         Some(to) => format!("{} AS period, ", rollup_sql("r.period", &q.grain, to)?),
         None => String::new(),
     };
+    let mut exclude: Vec<String> = std::iter::once("period".to_string()).chain(names).collect();
+    // Period bounds of the rolled-up period (time_rollup 'all': the span of the periods read).
+    if has("period_start") && has("period_end") {
+        exclude.extend(BOUND_COLUMNS.iter().map(|c| c.to_string()));
+        period.push_str(&match target {
+            Some(to) => {
+                let e = format!("period_interval({}, {})", rollup_sql("r.period", &q.grain, to)?, lit(&to.spec()));
+                format!("{e}.start AS period_start, {e}.end AS period_end, ")
+            }
+            None => "min(r.period_start) AS period_start, max(r.period_end) AS period_end, ".into(),
+        });
+    }
+    // Knowledge time of the rows rolled up: the newest vintage and write, any revision.
+    if VINTAGE_COLUMNS.iter().all(|c| has(c)) {
+        exclude.extend(VINTAGE_COLUMNS.iter().map(|c| c.to_string()));
+        aggs.push("max(r.vintage_date) AS vintage_date".into());
+        aggs.push("max(r.ingested_at) AS ingested_at".into());
+        aggs.push("bool_or(r.is_revision) AS is_revision".into());
+    }
     let order = if target.is_some() { "gid, period" } else { "gid" };
-    let exclude = std::iter::once("period".to_string()).chain(names).collect::<Vec<_>>().join(", ");
+    let exclude = exclude.join(", ");
     let aggs = if aggs.is_empty() { String::new() } else { format!("{}, ", aggs.join(", ")) };
     let wrap = |inner: &str| {
         format!(

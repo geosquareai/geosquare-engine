@@ -331,7 +331,8 @@ pub fn read_manifest_list(bytes: &[u8]) -> Result<Vec<ManifestFile>, E> {
 pub fn bound_bytes(ty: &str, text: &str) -> Option<Vec<u8>> {
     match ty {
         "int" | "date" => text.parse::<i32>().ok().map(|v| v.to_le_bytes().to_vec()),
-        "long" => text.parse::<i64>().ok().map(|v| v.to_le_bytes().to_vec()),
+        // timestamps: microseconds since 1970-01-01 (the writer asks DuckDB for epoch_us)
+        "long" | "timestamp" | "timestamptz" => text.parse::<i64>().ok().map(|v| v.to_le_bytes().to_vec()),
         "float" => text
             .parse::<f32>()
             .ok()

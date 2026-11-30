@@ -118,7 +118,10 @@ unsafe fn register_dataset_functions(
             ("period_to", Text),
             ("time_rollup", Text),
             ("time_rule", Text),
+            ("vintage", Text),
+            ("vintage_as_of", Text),
         ];
+        read_params.push(("snapshot_tag", Text));
         read_params.extend(time_params);
         let boundary_params = [
             ("boundary", Text),
@@ -141,6 +144,7 @@ unsafe fn register_dataset_functions(
             q.extend([
                 ("snapshot_id", Int),
                 ("as_of", Text),
+                ("snapshot_tag", Text),
                 ("geometry", Text),
                 ("radius_m", Float),
                 ("bbox", FloatList),
@@ -222,6 +226,10 @@ unsafe fn register_dataset_functions(
                 ("default_period", Text),
                 ("compact_extent", Bool),
                 ("embed_manifest", Bool),
+                ("period_bounds", Bool),
+                ("vintages", Bool),
+                ("vintage_date", Text),
+                ("properties", Text),
                 ("s3_region", Text),
                 ("s3_endpoint", Text),
                 ("s3_url_style", Text),
@@ -347,6 +355,12 @@ unsafe fn register_dataset_functions(
                 ("space_weight", Text),
                 ("time_aggregation", Text),
                 ("default_period", Text),
+                ("owner", Text),
+                ("source_name", Text),
+                ("license", Text),
+                ("share_policy", Text),
+                ("refresh", Text),
+                ("properties", Text),
                 ("s3_region", Text),
                 ("s3_endpoint", Text),
                 ("s3_url_style", Text),
@@ -432,6 +446,13 @@ unsafe fn register_dataset_functions(
                 maintenance::plan_expire,
                 pool.clone(),
             )?;
+            let mut tg = vec![("tag", Text), ("snapshot_id", Int)];
+            tg.extend(s3_named());
+            sql::register(con, "tag_cell_dataset", vec![Text], tg, maintenance::plan_tag, pool.clone())?;
+            let mut ut = vec![("tag", Text)];
+            ut.extend(s3_named());
+            sql::register(con, "untag_cell_dataset", vec![Text], ut, maintenance::plan_untag, pool.clone())?;
+            sql::register(con, "cell_dataset_snapshots", vec![Text], vec![], maintenance::plan_snapshots, pool.clone())?;
             sql::register(
                 con,
                 "write_cell_dataset",

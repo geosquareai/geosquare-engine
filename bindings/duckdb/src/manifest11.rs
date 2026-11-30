@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 pub const VERSION: &str = "1.1";
 const SPEC_VERSION: &str = "2.0";
 const SHARE_POLICIES: [&str; 3] = ["internal", "k_anon_only", "public"];
-const REFRESH: [&str; 6] = ["once", "daily", "weekly", "monthly", "yearly", "irregular"];
+const REFRESH: [&str; 7] = ["once", "daily", "weekly", "monthly", "quarterly", "yearly", "irregular"];
 
 /// Governance and lineage parameters of a write. Only manifest 1.1 records them.
 #[derive(Debug, Clone, Default)]
