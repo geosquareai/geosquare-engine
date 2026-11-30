@@ -82,5 +82,5 @@ duckdb/community-extensions (classic PAT with `public_repo`, or fine-grained wit
 pull requests on the fork). Without it the job only prints the descriptor.
 
 The first submission can be done the same way (tag) or by hand: render the descriptor with
-`python3 scripts/community_descriptor.py --version 0.1.0 --ref <sha> --out description.yml`
+`python3 scripts/community_descriptor.py --version 0.2.0 --ref <sha> --out description.yml`
 and open the pull request.
