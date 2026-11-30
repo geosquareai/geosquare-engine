@@ -214,9 +214,10 @@ joins, writes, snapshots, S3/HTTP, choosing a partition level):
 `tests/test_docs_examples.py`.
 Creating and changing datasets (create, insert, update/upsert, delete, schema and partition
 changes, for every layout): [docs/write-guide.md](docs/write-guide.md).
-Time cubes (`cell_time_values`, one row per cell and period: `period_type`, `period`,
-`period_from` / `period_to`, `time_rollup`, file pruning by period; a read without a period
-returns the cube's `default_period`, else the latest period, `period := 'all'` the whole cube):
+Time cubes (`cell_time_values`, one row per cell and period: `period_type` year, quarter,
+month, week, day or hour, `period`, `period_from` / `period_to`, `time_rollup`, file pruning by
+period; a read without a period returns the cube's `default_period`, else the latest period,
+`period := 'all'` the whole cube; opt-in `period_bounds` columns and vintages with as-of reads):
 [docs/time-cube.md](docs/time-cube.md).
 Compact cell sets (`cell_compact_set`), CATEGORICAL `majority_weighted` roll-ups, features to
 cells by value semantics, operational country boundaries, Crosswalk 1.0, time values from any
@@ -335,8 +336,11 @@ ratios of a line always sum to 1, whereas the Shapely oracle can count such a se
 `radius_m` with a `POINT` queries a circle (true distance); `with_geometry := 'wkb'` and
 `cell_to_wkb(...)` give WKB outlines for DuckDB spatial (vector tiles: see docs).
 
-`snapshot_id := <id>` / `as_of := <timestamp>` on `read_cell_dataset`, `query_cell_dataset` and
-`query_cell_datasets` read an older Iceberg snapshot.
+`snapshot_id := <id>` / `as_of := <timestamp>` / `snapshot_tag := '<tag>'` on `read_cell_dataset`,
+`query_cell_dataset` and `query_cell_datasets` read an older Iceberg snapshot.
+`tag_cell_dataset(path, tag := ..., snapshot_id := <current>)`, `untag_cell_dataset(path, tag :=
+...)` and `cell_dataset_snapshots(path)` manage standard Iceberg tags (see
+[docs/write-guide.md](docs/write-guide.md#snapshot-tags-iceberg)).
 
 Remote reads stream through an internal connection with a 256 MB read-ahead buffer
 (`GEOSQUARE_V2_STREAM_BUFFER`, e.g. `1GB`); DuckDB's ~1 MB default made S3 scans nearly
@@ -404,6 +408,44 @@ Newest Iceberg metadata: `metadata/version-hint.text` when present, else the thr
 highest-numbered `*.metadata.json` files ranked by `last-updated-ms`. Writes update the
 version hint, so `iceberg_scan('<table dir>')` also sees the newest snapshot.
 
+## 0.3.0: data-lake additions
+
+All opt-in: existing calls return the same rows on existing tables
+(`tests/test_compat_published.py`, 90 existing calls against the published 0.2.0 and the 0.1.0
+builds).
+
+| Addition | SQL | Docs |
+|---|---|---|
+| Period types `week` (ISO, `YYYY-Www`) and `quarter` (`YYYY-Qn`) | `period_type := 'week' \| 'quarter'`, labels in `period`, `period_from` / `period_to`, `time_rollup`, `period_valid` / `period_interval` / `period_relation` / `period_rollup` | [time-cube.md](docs/time-cube.md#periods) |
+| Valid time as columns | `write_cell_dataset(..., period_bounds := true)`: `period_start`, `period_end` (TIMESTAMP, UTC, end excluded) | [time-cube.md](docs/time-cube.md#valid-time-as-columns-period_bounds) |
+| Knowledge time | `write_cell_dataset(..., vintages := true [, vintage_date := DATE])`: `vintage_date`, `ingested_at`, `is_revision`; reads `vintage := 'latest' \| 'all'`, `vintage_as_of := DATE` | [time-cube.md](docs/time-cube.md#vintages-and-as-of-reads) |
+| Snapshot tags | `tag_cell_dataset`, `untag_cell_dataset`, `cell_dataset_snapshots`, `snapshot_tag :=` | [write-guide.md](docs/write-guide.md#snapshot-tags-iceberg) |
+| Governance on every dataset type, free properties | `owner`, `source_name`, `license`, `share_policy`, `refresh` (+ `quarterly`), `properties := '{"gsq.…": …}'` on `write_cell_dataset` and `update_cell_metadata`; `cell_dataset_info` columns `owner`, `source_name`, `license`, `share_policy`, `refresh`, `properties` (JSON), `period_bounds`, `vintages_kept` | [write-guide.md](docs/write-guide.md#governance-and-table-properties) |
+
+What 0.1.0 and 0.2.0 can do with tables that use them:
+
+| Written with | 0.1.0 / 0.2.0 |
+|---|---|
+| week or quarter cube | cannot read it (`unknown period_type`) |
+| `period_bounds := true` | reads the same rows (bounds as extra columns), except `time_rollup`, which then also groups by the bounds (one row per original period); append refused |
+| `vintages := true` | reads every vintage (no vintage is picked); validation fails; append refused |
+| tags | read the table as before; any write by them resets the refs (tags lost), their `expire_snapshots` expires tagged snapshots |
+| governance / `gsq.*` properties on 1.0, `refresh := 'quarterly'` on 1.1 | read and validate as before; their writes keep them |
+
+Storage cost of the time columns, measured on a production file (`people_yearly`, level 12, 233
+columns, 39,995 rows, 5 row groups, the Central Jakarta partition): the five columns
+(`period_start`, `period_end`, `vintage_date`, `ingested_at`, `is_revision`) add 5,058 bytes to a
+6,839,483-byte file (0.074 %): 1,426 bytes of column data (about 285 per row group) and about
+3.6 KB of footer. A 1 km² query (437 cells) reads one row group of 1,316,516 bytes, 287 bytes more.
+
+Other engines: the Iceberg metadata was checked with pyiceberg 0.12 (`tests/test_iceberg_engines.py`)
+and Iceberg Java 1.10 (the library behind Trino, Athena and Spark; table loaded by metadata pointer
+and scans planned): types and field ids, `refs` with tags, reads by tag, partition and metric
+pruning on `packed_id`, `period_start` and `vintage_date`, sort order, schema evolution by
+`alter_cell_dataset`. Fixed in 0.3.0: a DOUBLE column added by `alter_cell_dataset` had the default
+`0` (an integer), which Iceberg Java refuses (the whole table did not load); it is now `0.0`, and
+any later write, metadata update or tag rewrites older schemas the same way.
+
 ## Limits
 
 - Iceberg tables have no catalog: a commit refuses to land if another writer moved the
@@ -418,6 +460,14 @@ version hint, so `iceberg_scan('<table dir>')` also sees the newest snapshot.
   separate (`tests/test_multi_db.py`); those connections keep the database open until
   the process ends.
 - The Wasm build has no native S3 client (writing is for the backend).
+- Iceberg: an upsert lists the files it keeps from rewritten manifests again as added files, and
+  overwrites and upserts do not write `DELETED` manifest entries for the files they replace; the
+  current snapshot reads the same everywhere, but incremental readers (changes between snapshots)
+  see those files as new. A column added by `alter_cell_dataset` carries an `initial-default`, a
+  format v3 feature in a v2 table: pyiceberg, DuckDB and Iceberg Java 1.10 load and plan it, but
+  Iceberg Java's format check (`Schema.checkCompatibility`) rejects a non-null default before v3,
+  so an engine that commits through Iceberg Java (Athena or Trino writing to the table) would
+  likely be refused (not tested).
 
 ## Tests
 
@@ -426,10 +476,13 @@ tests/wasm/run.sh                                       # DuckDB-Wasm in headles
 ./build.sh
 tests/run_versions.sh                                   # spec 2.0 vectors on DuckDB 1.4.0 ... 2.0.0
 TESTS="tests/test_vectors.py tests/test_datasets.py tests/test_iceberg_planned.py tests/test_fill_nulls.py tests/test_docs_examples.py tests/test_multi_db.py tests/test_detect.py tests/test_serving.py" tests/run_versions.sh
+make test_versions                                      # every suite of the list, including the 0.3.0 tests:
+# test_period_types, test_period_bounds, test_vintages, test_snapshot_tags, test_governance
 # against another build (e.g. the published one for the same DuckDB version): existing calls give the same rows
 python tests/test_compat_published.py build/linux_amd64/geosquare_v2.duckdb_extension <other>/geosquare_v2.duckdb_extension
 python tests/test_metadata.py build/linux_amd64/geosquare_v2.duckdb_extension   # needs pyiceberg, geosquare_v2
 python tests/test_iceberg_metrics.py build/linux_amd64/geosquare_v2.duckdb_extension   # needs pyiceberg
+python tests/test_iceberg_engines.py build/linux_amd64/geosquare_v2.duckdb_extension   # needs pyiceberg[pyarrow]
 # needs geosquare_v2, shapely, pyiceberg:
 python tests/test_polyfill_oracle.py build/linux_amd64/geosquare_v2.duckdb_extension ../geosquare-v2
 python tests/test_oracles.py build/linux_amd64/geosquare_v2.duckdb_extension ../geosquare-v2 [pyiceberg table dir]
@@ -466,6 +519,17 @@ Beberapa nama fungsi berbeda dari binding Python/Wasm karena bentrok dengan Duck
 `decode` → `gid_to_canonical`, `unpack` → `packed_to_gid` / `unpack_int64`, `version` → `geosquare_engine_version`);
 daftarnya di bagian "Names compared with the Python and Wasm bindings".
 Batasan dan cara uji ada di bagian Limits dan Tests di atas.
+
+### 0.3.0
+
+Tipe periode baru `week` (minggu ISO, `YYYY-Www`) dan `quarter` (`YYYY-Qn`); kolom waktu berlaku
+`period_start` / `period_end` (`period_bounds := true`); vintage dengan `vintage_date`,
+`ingested_at`, `is_revision` (`vintages := true`) dan pembacaan as-of (`vintage_as_of := DATE`);
+tag snapshot Iceberg (`tag_cell_dataset`, `untag_cell_dataset`, `cell_dataset_snapshots`,
+`snapshot_tag :=`); governance (`owner`, `source_name`, `license`, `share_policy`, `refresh`)
+untuk semua jenis dataset dan properti bebas `gsq.*`. Semuanya opsional: panggilan lama memberi
+baris yang sama. Build 0.1.0 / 0.2.0 tidak bisa membaca cube week/quarter, tidak memilih vintage,
+dan menghapus tag bila menulis ke tabel bertag. Lihat bagian "0.3.0" di atas.
 
 ### expire_snapshots: default retain_last sekarang 2
 

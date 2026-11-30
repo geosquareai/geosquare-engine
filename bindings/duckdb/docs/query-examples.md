@@ -510,9 +510,12 @@ options below.
 ## Iceberg snapshots and time travel
 
 Each write is a snapshot; the newest one is found through `metadata/version-hint.text`.
-`snapshot_id := <id>` or `as_of := <timestamp>` (the newest snapshot at or before it) reads
+`snapshot_id := <id>`, `as_of := <timestamp>` (the newest snapshot at or before it) or
+`snapshot_tag := '<tag>'` (see [snapshot tags](write-guide.md#snapshot-tags-iceberg)) reads
 an older snapshot in `read_cell_dataset`, `query_cell_dataset` and `query_cell_datasets`.
-Snapshots removed by `expire_snapshots` cannot be read any more.
+Snapshots removed by `expire_snapshots` cannot be read any more; tagged ones are never removed.
+`as_of` is the time of the write (Iceberg); the time a source published a value is
+`vintage_as_of` on cubes that keep vintages ([time-cube.md](time-cube.md#vintages-and-as-of-reads)).
 
 ```sql
 LOAD iceberg;
@@ -522,6 +525,11 @@ SELECT count(*) FROM query_cell_dataset('/data/pop_ice', bbox := [106.82, -6.18,
   as_of := now()::VARCHAR);
 
 SELECT sequence_number, snapshot_id, manifest_list FROM iceberg_snapshots('/data/pop_ice') ORDER BY sequence_number;
+
+-- name the first snapshot, list the snapshots with their tags, read by tag
+SELECT * FROM tag_cell_dataset('/data/pop_ice', tag := 'first', snapshot_id := getvariable('first_id'));
+SELECT snapshot_id, committed_at, operation, total_records, tags FROM cell_dataset_snapshots('/data/pop_ice');
+SELECT count(*), sum(population) FROM read_cell_dataset('/data/pop_ice', snapshot_tag := 'first');
 
 -- read an older snapshot by its metadata file (table functions take constants, so pass
 -- the path through a variable or write it out)

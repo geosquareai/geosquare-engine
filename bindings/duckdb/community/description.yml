@@ -1,7 +1,7 @@
 extension:
   name: geosquare_v2
   description: GeoSquare V2 square-grid cells in SQL - point/polygon/line to cells, packed ids, topology, and cell datasets on Parquet and Iceberg
-  version: 0.2.0
+  version: 0.3.0
   language: Rust
   build: cargo
   license: Apache-2.0

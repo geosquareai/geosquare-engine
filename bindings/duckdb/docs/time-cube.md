@@ -9,7 +9,9 @@ traffic, monthly night lights. Every SQL block below runs in `tests/test_docs_ex
 Contents: [periods](#periods) · [writing](#writing) · [reading](#reading-a-period-or-a-range) (latest by default) ·
 [roll-up in time](#roll-up-in-time) · [with space](#time-and-space-together) ·
 [several datasets](#several-datasets) · [changing](#append-upsert-compact) ·
-[checks](#checks-and-metadata) · [storage](#how-it-is-stored)
+[valid time as columns](#valid-time-as-columns-period_bounds) ·
+[vintages and as-of reads](#vintages-and-as-of-reads) · [checks](#checks-and-metadata) ·
+[storage](#how-it-is-stored) · [older builds](#reading-with-older-builds-010-020)
 
 ## Periods
 
@@ -18,9 +20,20 @@ One period type per dataset, all in UTC, written as text labels:
 | `period_type` | Label | Example |
 |---|---|---|
 | `year` | `YYYY` | `2026` |
+| `quarter` | `YYYY-Qn`, n 1 to 4 | `2026-Q4` |
 | `month` | `YYYY-MM` | `2026-11` |
+| `week` | `YYYY-Www`, the ISO week: Monday 00:00 UTC to the next Monday; `YYYY` is the ISO week-year | `2026-W47` |
 | `day` | `YYYY-MM-DD` | `2026-11-19` |
 | `hour` with `bucket_hours` 1, 2, 3, 4, 6, 8 or 12 | `YYYY-MM-DDTHH`, HH a multiple of the bucket | `2026-11-19T04` |
+
+`quarter` and `week` are additions of this extension (0.3.0); geosquare-v2 and builds 0.1.0 /
+0.2.0 know year, month, day and hour only. A week belongs to the ISO week-year of its Thursday,
+so `2026-W01` starts on Monday 2025-12-29 and `2027-01-01` is in `2026-W53`; a year has 52 or 53
+weeks.
+
+Periods nest exactly along hour, day, month, quarter, year and along hour, day, week. A week
+does not nest in a month, quarter or year (it can straddle two of them), and a month does not
+nest in a week.
 
 A label is the half-open interval `[start, end)`. The extension can check and compare them:
 
@@ -30,6 +43,12 @@ SELECT period_valid('2026-02-29', 'day') AS leap_day_2026,          -- false
        period_interval('2026-11', 'month') AS month_interval,
        period_relation('2026-11-19', 'day', '2026-11', 'month') AS relation,  -- contained
        period_rollup('2026-11-19T05', 'hour:1', 'day') AS day;      -- 2026-11-19
+
+SELECT period_valid('2025-W53', 'week') AS w53_2025,                -- false: 2025 has 52 weeks
+       period_interval('2026-W01', 'week') AS first_week,           -- 2025-12-29 to 2026-01-05
+       period_rollup('2026-11-19', 'day', 'week') AS week,          -- 2026-W47
+       period_rollup('2026-11', 'month', 'quarter') AS quarter,     -- 2026-Q4
+       period_relation('2026-W14', 'week', '2026-Q1', 'quarter') AS w14;  -- overlap
 ```
 
 `period_type` can carry the bucket (`'hour:4'`) or take it from `bucket_hours`.
@@ -67,7 +86,7 @@ SELECT * FROM write_cell_dataset('SELECT * FROM rain', '/data/rain_ice',
 
 Time options of `write_cell_dataset`:
 
-- `period_type` — `year`, `month`, `day`, `hour` (with `bucket_hours`) or `hour:N`
+- `period_type` — `year`, `quarter`, `month`, `week`, `day`, `hour` (with `bucket_hours`) or `hour:N`
 - `period_start`, `period_end` — the declared range `[start, end)`; by default the first
   period of the data and the period after the last one. Every row must be inside it.
 - `time_aggregation` — how a MEASUREMENT column rolls up in time: `mean`, `min`, `max` or
@@ -79,9 +98,14 @@ Time options of `write_cell_dataset`:
 - `default_period` — the period a read without period parameters returns (see below).
 - `space_aggregation`, `space_weight` — the parent rules `rollup_level` uses, stored with the
   cube (see [write-guide.md](write-guide.md#parent-rules-stored-with-the-data)).
-- `time_chunk` — `month` (default), `year`, `day` or `none`: how many periods one data file
-  holds (partitioned and Iceberg). Smaller chunks skip more files for a short range; larger
-  ones make fewer files.
+- `time_chunk` — `month` (default; `year` for week and quarter cubes), `year`, `day` or `none`:
+  how many periods one data file holds (partitioned and Iceberg). Smaller chunks skip more files
+  for a short range; larger ones make fewer files. A week cube is chunked by ISO week-year, or
+  one week per file for `month` and `day`.
+- `period_bounds` — `true` stores `period_start` and `period_end` on every row (see
+  [valid time as columns](#valid-time-as-columns-period_bounds)).
+- `vintages`, `vintage_date` — keep every vintage of a cell and period (see
+  [vintages](#vintages-and-as-of-reads)).
 
 The writer refuses labels that are not of the period type (`2026-02-30`, `T03` in a 4-hour
 cube), periods outside the declared range, two rows for one cell and period, and a
@@ -136,14 +160,23 @@ SELECT * FROM update_cell_metadata('/data/rain_part', default_period := 'latest'
 ```
 
 `period` and `period_from` / `period_to` take a label of the dataset's period type or a
-coarser one (`'2026'`, `'2026-02'`), never a finer one. Partitioned and Iceberg datasets
-read only the files whose periods overlap the range: Iceberg files by the `period` bounds
-in the table manifests, partitioned files by the period chunk in their name.
+coarser one its periods nest in (`'2026'`, `'2026-Q1'`, `'2026-02'`; a week for a day or hour
+cube), never a finer one. A label of a type that does not nest is refused: a week cube takes
+week labels only, and a week label is refused by a month, quarter or year cube. Partitioned and
+Iceberg datasets read only the files whose periods overlap the range: Iceberg files by the
+`period` bounds in the table manifests, partitioned files by the period chunk in their name.
+
+```sql
+-- the days of a quarter and of an ISO week
+SELECT count(DISTINCT period) FROM read_cell_dataset('/data/rain_part', period := '2026-Q1');   -- 90
+SELECT min(period), max(period) FROM read_cell_dataset('/data/rain_flat', period := '2026-W06'); -- 2026-02-02, 2026-02-08
+```
 
 ## Roll-up in time
 
-`time_rollup` gives one row per cell and coarser period (`'year'`, `'month'`, `'day'`,
-`'hour:N'`), or per cell over the whole range (`'all'`). COUNT and TOTAL are summed,
+`time_rollup` gives one row per cell and coarser period (`'year'`, `'quarter'`, `'month'`,
+`'week'`, `'day'`, `'hour:N'`) the cube's periods nest in, or per cell over the whole range
+(`'all'`). Days and hours roll up to weeks; a week cube rolls up to `'all'` only. COUNT and TOTAL are summed,
 MEASUREMENT uses its `time_aggregation`; `time_rule` overrides it
 (`'max'` or `'{"rain_mm": "max"}'`). `period_count` is the number of periods in each row.
 
@@ -152,6 +185,10 @@ MEASUREMENT uses its `time_aggregation`; `time_rule` overrides it
 SELECT period, count(*) AS cells, avg(rain_mm) AS mean_rain, sum(storms) AS storms
 FROM read_cell_dataset('/data/rain_ice', time_rollup := 'month')
 GROUP BY 1 ORDER BY 1;
+
+-- weekly and quarterly values
+SELECT period, count(*) AS cells FROM read_cell_dataset('/data/rain_part', time_rollup := 'week', period := '2026-02') GROUP BY 1 ORDER BY 1;
+SELECT period, avg(rain_mm) FROM read_cell_dataset('/data/rain_flat', time_rollup := 'quarter') GROUP BY 1;
 
 -- the wettest day of February per cell
 SELECT gid, rain_mm, period_count
@@ -188,7 +225,9 @@ period inside it, a label finer than a cube's periods is refused for that cube.
 `time_join := 'asof'` joins cubes of different period types: the cubes of the finest period
 type join on equal labels, and each coarser cube gives every row the value of its latest
 selected period that starts at or before the row's period (the period containing it when there
-is one; a 2026 day takes the 2025 value of a yearly cube without 2026). Each cube then also
+is one; a 2026 day takes the 2025 value of a yearly cube without 2026). A week cube is the
+finest type next to month, quarter and year cubes: each week takes the month (quarter, year)
+that starts at or before its Monday, e.g. `2026-W05` (26 January to 1 February) takes January. Each cube then also
 reads the period parameters at its own type (a day label selects the year containing it, one
 period earlier is read too so the ASOF join finds a value), and `time_rollup` to a type finer
 than a cube leaves that cube as it is. Datasets at different levels are joined at the finest
@@ -250,6 +289,95 @@ SELECT * FROM compact_cell_dataset('/data/rain_ice');
 
 Flat and partitioned cubes are rewritten whole (`mode := 'overwrite'`), as for cell values.
 
+## Valid time as columns (period_bounds)
+
+`period_bounds := true` stores the interval of each row's period next to it: `period_start` and
+`period_end`, TIMESTAMP in UTC, end excluded, derived from `period` by the writer (a query
+column of either name is replaced). Other engines (Athena, Trino) can then filter and join on
+time without knowing the labels, and Iceberg keeps their bounds in the table manifests. The
+manifest records `period_bounds: true`; appends, upserts and compaction keep the columns, an
+append cannot drop them, and an overwrite may (`period_bounds := false`). A `time_rollup`
+returns the bounds of the rolled-up period (`'all'`: the span of the periods read), and
+`rollup_level` and joins keep them.
+
+```sql
+SELECT * FROM write_cell_dataset('SELECT * FROM rain', '/data/rain_bounds',
+  layout := 'iceberg', partition_level := 7, period_type := 'day',
+  value_semantics := '{"rain_mm": "MEASUREMENT", "storms": "COUNT"}',
+  time_aggregation := 'sum', period_bounds := true);
+
+SELECT period, period_start, period_end, sum(rain_mm)
+FROM read_cell_dataset('/data/rain_bounds', time_rollup := 'week', period := '2026-02')
+GROUP BY ALL ORDER BY 1;
+```
+
+## Vintages and as-of reads
+
+A source can revise a value after it published it (CPI, GDP, survey estimates). A cube written
+with `vintages := true` keeps every vintage of a cell and period instead of replacing it:
+
+- `vintage_date` (DATE): when the source published the value. The query gives it as a column;
+  without that column every row gets the `vintage_date :=` parameter, else today (UTC).
+- `ingested_at` (TIMESTAMP, UTC): when this write ran, added by the writer (compaction keeps it).
+- `is_revision` (BOOLEAN): true when an older vintage of the same cell and period exists in the
+  table or in the batch.
+
+The row key becomes (cell, period, vintage_date): `mode := 'append'` adds newer vintages (a row
+already in the table is refused, and so is a vintage older than every stored one of its cell and
+period, which would make stored rows revisions); `mode := 'upsert'` replaces rows of the same key
+or adds any vintage, and recomputes `is_revision` in the partitions it rewrites. The manifest
+records `vintages_kept: true` and `identity.unique_key: [gid, period, vintage_date]`.
+
+Reads pick one vintage per (cell, period), so a cube that keeps vintages still reads like a cube:
+
+| Parameter | Rows |
+|---|---|
+| none, or `vintage := 'latest'` | the newest vintage of each cell and period |
+| `vintage := 'all'` | every stored vintage |
+| `vintage_as_of := DATE` | the newest vintage with `vintage_date` on or before the date: what was known then (design section 8.5) |
+
+This works with period filters, `time_rollup` and `rollup_level` (on the selected vintage; with
+`vintage := 'all'` they are refused), several datasets (the vintage columns of each cube come
+along, prefixed with the folder name when two cubes have them), `cells` and `v1_gids`. A read
+without period parameters returns the stored `default_period`, else the latest period; with
+`vintage_as_of` the latest period visible on that date among the rows the read covers.
+`vintage := 'latest' | 'all'` is accepted, and ignored, on every dataset; `vintage_as_of` is refused
+by a cube that does not keep vintages (several datasets: it applies to the cubes that do).
+Validation and `cell_dataset_stats` cover every stored vintage.
+
+```sql
+-- three releases of a monthly price index: January in February, January revised and February in
+-- March, everything revised and March in April
+CREATE TABLE releases AS
+SELECT packed_id, strftime(DATE '2026-01-01' + INTERVAL (m) MONTH, '%Y-%m') AS period,
+       (100 + m + r)::DOUBLE AS cpi, CAST(DATE '2026-02-01' + INTERVAL (r) MONTH AS DATE) AS vintage_date
+FROM polygon_to_cells('ID',
+  'POLYGON ((106.78 -6.24, 106.84 -6.24, 106.84 -6.20, 106.78 -6.20, 106.78 -6.24))', 12),
+  range(3) t(r), range(3) u(m)
+WHERE m <= r;
+
+SELECT * FROM write_cell_dataset($$SELECT * FROM releases WHERE vintage_date < DATE '2026-04-01'$$,
+  '/data/cpi', layout := 'iceberg', partition_level := 7, period_type := 'month',
+  value_semantics := 'MEASUREMENT', time_aggregation := 'mean', vintages := true);
+SELECT * FROM write_cell_dataset($$SELECT * FROM releases WHERE vintage_date = DATE '2026-04-01'$$,
+  '/data/cpi', layout := 'iceberg', mode := 'append');
+
+SELECT period, vintage_date, is_revision, avg(cpi)
+FROM read_cell_dataset('/data/cpi', period := 'all', vintage := 'all') GROUP BY ALL ORDER BY 1, 2;
+
+-- the latest release (one row per cell and month), and what was known on 15 March
+SELECT period, vintage_date, avg(cpi) FROM read_cell_dataset('/data/cpi', period := 'all') GROUP BY ALL ORDER BY 1;
+SELECT period, vintage_date, avg(cpi)
+FROM read_cell_dataset('/data/cpi', period := 'all', vintage_as_of := DATE '2026-03-15') GROUP BY ALL ORDER BY 1;
+
+-- without a period: the latest month visible on that date (February)
+SELECT DISTINCT period FROM read_cell_dataset('/data/cpi', vintage_as_of := DATE '2026-03-15');
+```
+
+Small-area reads stay cheap: the vintage is picked per (cell, period) over the rows of the area
+only. The five opt-in columns add little to a level-12 file (README, "0.3.0: storage cost of the
+time columns", has a measurement on a production file).
+
 ## Checks and metadata
 
 ```sql
@@ -261,6 +389,11 @@ SELECT "column", semantics, time_aggregation FROM cell_dataset_columns('/data/ra
 -- time_manifest, unique_cell_periods, periods (labels inside the declared range) and,
 -- for flat cubes, sorted_by_gid_period
 SELECT * FROM validate_cell_dataset('/data/rain_flat');
+
+-- with period bounds: period_bounds (derived from period); with vintages: vintages (no missing
+-- vintage_date or ingested_at, is_revision true exactly after the first vintage)
+SELECT "check", ok FROM validate_cell_dataset('/data/cpi');
+SELECT period_bounds, vintages_kept FROM cell_dataset_info('/data/cpi');
 ```
 
 ## How it is stored
@@ -274,7 +407,22 @@ SELECT * FROM validate_cell_dataset('/data/rain_flat');
 The manifest has `dataset_type: cell_time_values`, `period_type`, `bucket_hours`,
 `timezone: UTC`, `period_start`, `period_end`, `identity.unique_key: [gid, period]`,
 `identity.unique_gid: false`, `storage.sorted_by: [gid, period]`, `storage.time_chunk` and
-`time_aggregation` per value field. Time cubes are written as manifest 1.0.
+`time_aggregation` per value field. Time cubes are written as manifest 1.0. Opt-in keys:
+`period_bounds: true` (columns `period_start`, `period_end` after `period`), `vintages_kept:
+true` (columns `vintage_date`, `ingested_at`, `is_revision` last; unique key and sort order
+`[gid, period, vintage_date]`). With either option the flat file is no longer exactly the
+geosquare-v2 time store file (it has the extra columns).
 
 Cell-value datasets are read and written exactly as before; the time options only apply
 to a dataset whose manifest says `cell_time_values`.
+
+## Reading with older builds (0.1.0, 0.2.0)
+
+Cubes written without the new options are unchanged. With them (measured by
+`tests/test_compat_published.py` against the published 0.2.0 and the 0.1.0 builds):
+
+| Written with | 0.1.0 / 0.2.0 | Notes |
+|---|---|---|
+| `period_type := 'week'` or `'quarter'` | refused (`unknown period_type`) | new period types |
+| `period_bounds := true` | read: same rows for period reads, area queries, `rollup_level`; `period_start` / `period_end` come along as extra columns | their `time_rollup` also groups by the bounds and returns one row per original period instead of the roll-up; their `validate_cell_dataset` reports the extra columns; their append is refused (columns differ) |
+| `vintages := true` | read, but every vintage (no vintage is picked: several rows per cell and period) | their validation fails (key); their append is refused (columns differ) |

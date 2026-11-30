@@ -274,12 +274,61 @@ than `older_than`). The default `retain_last` is 2, so the current snapshot and 
 it stay. It writes new metadata without the others, and deletes the files only they used. Files no metadata refers to (left by a failed or running write) are deleted only when
 older than `orphan_age_hours` (default 24), so a write in progress is safe. Dry run is the
 default: the call only reports what it would delete. Pass `dry_run := false` to delete. Older
-snapshots are no longer readable after a real run.
+snapshots are no longer readable after a real run. Tagged snapshots (below) are never expired:
+they are kept, with their files, in addition to the `retain_last` newest snapshots, which are
+counted by time whether tagged or not.
 
 ```sql
 SELECT * FROM expire_snapshots('/data/w_ice');
 SELECT * FROM expire_snapshots('/data/w_ice', retain_last := 2, dry_run := false);
 SELECT count(*) FROM iceberg_snapshots('/data/w_ice');
+```
+
+## Snapshot tags (Iceberg)
+
+A delivery or a release names the exact snapshot it used: `tag_cell_dataset(path, tag :=
+'release-2026-11', snapshot_id := NULL)` tags a snapshot (the current one by default) with a
+standard Iceberg tag (`refs` in the table metadata, type `tag`), which Trino, Athena, Spark and
+pyiceberg also see. A tag does not move: tagging another snapshot with a name in use is refused
+(tagging the same snapshot again is accepted); `untag_cell_dataset(path, tag := ...)` removes it.
+Reads take `snapshot_tag := '...'` (any ref name, `main` is the current snapshot) instead of
+`snapshot_id` / `as_of`. Writes, `update_cell_metadata`, `alter_cell_dataset` and
+`compact_cell_dataset` keep the tags; `expire_snapshots` never removes a tagged snapshot.
+`cell_dataset_snapshots(path)` lists the snapshots, oldest first: `snapshot_id`, `committed_at`
+(TIMESTAMP, UTC), `operation`, `total_records`, `added_records`, `parent_snapshot_id`,
+`is_current` and `tags`.
+
+Builds 0.1.0 and 0.2.0 do not know tags: a write by them resets the table's refs to `main` (the
+tags are lost) and their `expire_snapshots` expires tagged snapshots. Write and expire tagged
+tables with 0.3.0 or later.
+
+```sql
+SELECT * FROM tag_cell_dataset('/data/w_ice', tag := 'release-2026-11');
+SELECT snapshot_id, operation, total_records, is_current, tags FROM cell_dataset_snapshots('/data/w_ice');
+SELECT count(*) FROM read_cell_dataset('/data/w_ice', snapshot_tag := 'release-2026-11');
+SELECT * FROM untag_cell_dataset('/data/w_ice', tag := 'release-2026-11');
+```
+
+## Governance and table properties
+
+`owner`, `source_name`, `license`, `share_policy` (`internal`, `k_anon_only`, `public`) and
+`refresh` (`once`, `daily`, `weekly`, `monthly`, `quarterly`, `yearly`, `irregular`) are stored on
+every dataset type, at write time or later with `update_cell_metadata`: in the manifest's
+`governance` block for manifest 1.1, in `dataset_info.governance` for manifest 1.0 datasets and
+time cubes (the 1.0 contract has no place for them). Only given values are stored for 1.0 (no
+defaults); 1.1 defaults to `internal` and `once`. `cell_dataset_info` shows them as columns.
+
+Free table properties go under the `gsq.` prefix: `properties := '{"gsq.card_version": "3",
+"gsq.licence_code": "S0"}'` on `write_cell_dataset` or `update_cell_metadata` writes Iceberg
+table properties (folders: `dataset_info.properties`); other keys are refused, numbers and
+booleans are stored as text, and `null` removes a property. `cell_dataset_info` returns them as
+the JSON column `properties`. Writes, compaction and older builds keep both.
+
+```sql
+SELECT * FROM update_cell_metadata('/data/w_ice', owner := 'data team', license := 'S0',
+  share_policy := 'k_anon_only', refresh := 'quarterly',
+  properties := '{"gsq.card_version": "3", "gsq.licence_code": "S0"}');
+SELECT owner, license, share_policy, refresh, properties->>'gsq.card_version' FROM cell_dataset_info('/data/w_ice');
 ```
 
 ## From a raster (GeoTIFF / COG)
@@ -314,9 +363,10 @@ guards against huge boxes.
 
 ## Time cubes
 
-Values per cell and period (daily, hourly, monthly) are written with `period_type` and a
-`period` column; append and upsert are keyed on (cell, period). See
-[time-cube.md](time-cube.md).
+Values per cell and period (hourly, daily, weekly, monthly, quarterly, yearly) are written with
+`period_type` and a `period` column; append and upsert are keyed on (cell, period), or (cell,
+period, vintage_date) for cubes that keep vintages. `period_bounds := true` adds `period_start` /
+`period_end`. See [time-cube.md](time-cube.md).
 
 ## Check what was written
 

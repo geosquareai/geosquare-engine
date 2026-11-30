@@ -4,7 +4,7 @@
 Takes community/description.yml as the template and sets extension.version and repo.ref,
 leaving every other line (and its formatting) untouched.
 
-    python3 scripts/community_descriptor.py --version 0.2.0 --ref <40-char sha> --out path
+    python3 scripts/community_descriptor.py --version 0.3.0 --ref <40-char sha> --out path
 """
 import argparse
 import re
@@ -34,7 +34,7 @@ def render(template: str, version: str, ref: str) -> str:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--template", default=str(HERE / "community" / "description.yml"))
-    p.add_argument("--version", required=True, help="extension version, e.g. 0.2.0 (no leading v)")
+    p.add_argument("--version", required=True, help="extension version, e.g. 0.3.0 (no leading v)")
     p.add_argument("--ref", required=True, help="full commit sha of geosquare-engine")
     p.add_argument("--out", required=True)
     a = p.parse_args()
