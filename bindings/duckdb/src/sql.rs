@@ -102,23 +102,41 @@ fn prefetch(files: &[(String, Option<i64>)], share: f64) {
     #[cfg(not(target_family = "wasm"))]
     {
         let Ok(first) = lease() else { return };
-        let one = |sql: &str| query_text_on(&first, sql).ok().and_then(|r| r.into_iter().next()?.into_iter().next().flatten());
-        if one("SELECT current_setting('enable_external_file_cache')::VARCHAR").as_deref() != Some("true") {
+        let one = |sql: &str| {
+            query_text_on(&first, sql)
+                .ok()
+                .and_then(|r| r.into_iter().next()?.into_iter().next().flatten())
+        };
+        if one("SELECT current_setting('enable_external_file_cache')::VARCHAR").as_deref()
+            != Some("true")
+        {
             return;
         }
-        let cached: std::collections::HashSet<String> = query_text_on(&first, "SELECT DISTINCT path FROM duckdb_external_file_cache()")
-            .map(|rows| rows.into_iter().filter_map(|r| r.into_iter().next().flatten()).collect())
-            .unwrap_or_default();
+        let cached: std::collections::HashSet<String> = query_text_on(
+            &first,
+            "SELECT DISTINCT path FROM duckdb_external_file_cache()",
+        )
+        .map(|rows| {
+            rows.into_iter()
+                .filter_map(|r| r.into_iter().next().flatten())
+                .collect()
+        })
+        .unwrap_or_default();
         // DuckDB 2.0 merges the column chunks of a row group into few requests; before, one each.
-        let merges = one("SELECT current_setting('parquet_prefetch_column_gap')::VARCHAR").is_some()
-            || query_text_on(&first, "SELECT 1 FROM duckdb_settings() WHERE name = 'parquet_prefetch_column_gap'")
-                .is_ok_and(|r| !r.is_empty());
+        let merges = one("SELECT current_setting('parquet_prefetch_column_gap')::VARCHAR")
+            .is_some()
+            || query_text_on(
+                &first,
+                "SELECT 1 FROM duckdb_settings() WHERE name = 'parquet_prefetch_column_gap'",
+            )
+            .is_ok_and(|r| !r.is_empty());
         let (small, wide) = (whole_file_limit(), whole_file_wide_limit());
         let todo: Vec<(&String, bool)> = files
             .iter()
             .filter(|(f, _)| !cached.contains(f))
             .map(|(f, size)| {
-                let whole = size.is_some_and(|s| s <= small || (!merges && share >= 0.5 && s <= wide));
+                let whole =
+                    size.is_some_and(|s| s <= small || (!merges && share >= 0.5 && s <= wide));
                 (f, whole)
             })
             .collect();
@@ -143,7 +161,9 @@ fn prefetch(files: &[(String, Option<i64>)], share: f64) {
             for l in &leases {
                 let queue = &queue;
                 s.spawn(move || loop {
-                    let Some((f, whole)) = queue.lock().unwrap().next() else { break };
+                    let Some((f, whole)) = queue.lock().unwrap().next() else {
+                        break;
+                    };
                     let sql = if whole {
                         format!("SELECT octet_length(content) FROM read_blob({})", lit(f))
                     } else {
@@ -279,7 +299,9 @@ pub fn par_best<T: Send, R: Send>(
                 let (queue, results, f, pool) = (&queue, &results, &f, pool.clone());
                 s.spawn(move || {
                     let work = || loop {
-                        let Some((i, item)) = queue.lock().unwrap().next() else { break };
+                        let Some((i, item)) = queue.lock().unwrap().next() else {
+                            break;
+                        };
                         let r = f(l, item).map_err(|e| e.to_string());
                         results.lock().unwrap()[i] = Some(r);
                     };
@@ -899,7 +921,8 @@ unsafe extern "C" fn proxy_init(info: duckdb_init_info) {
                 } else {
                     format!("SELECT {} FROM ({sql}) AS gs_proj", cols.join(", "))
                 };
-                let share = cols.iter().filter(|c| !c.starts_with("0::")).count() as f64 / names.len().max(1) as f64;
+                let share = cols.iter().filter(|c| !c.starts_with("0::")).count() as f64
+                    / names.len().max(1) as f64;
                 with_pool(&bound.pool, || {
                     if !bound.extras.prefetch.is_empty() {
                         prefetch(&bound.extras.prefetch, share);

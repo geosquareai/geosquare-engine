@@ -183,7 +183,10 @@ pub fn plan_validate(p: &Params) -> Result<Plan, E> {
         .filter_map(|f| f.get("name").and_then(Json::as_str).map(str::to_string))
         .collect();
     // whole cube: every period and every vintage, not the latest only
-    let from = format!("read_cell_dataset({}, period := 'all', vintage := 'all')", lit(&root));
+    let from = format!(
+        "read_cell_dataset({}, period := 'all', vintage := 'all')",
+        lit(&root)
+    );
     let cols: Vec<String> = sql::query_text_on(
         &lease,
         &format!("SELECT column_name FROM (DESCRIBE SELECT * FROM {from})"),
@@ -303,7 +306,11 @@ pub fn plan_validate(p: &Params) -> Result<Plan, E> {
                 _ => String::new(),
             };
             (
-                if vintages && has("vintage_date") { format!("({key}, period, vintage_date)") } else { format!("({key}, period)") },
+                if vintages && has("vintage_date") {
+                    format!("({key}, period, vintage_date)")
+                } else {
+                    format!("({key}, period)")
+                },
                 format!(
                     "count(*) FILTER (WHERE period IS NULL OR NOT period_valid(period, {}){range})",
                     lit(&g.spec())
@@ -338,7 +345,11 @@ pub fn plan_validate(p: &Params) -> Result<Plan, E> {
         ),
     ));
     if let Some(g) = &grain {
-        let what = if vintages { "(cell, period, vintage_date)" } else { "(cell, period)" };
+        let what = if vintages {
+            "(cell, period, vintage_date)"
+        } else {
+            "(cell, period)"
+        };
         checks.push((
             "unique_cell_periods".into(),
             distinct == rows && null_ids == 0,
@@ -470,14 +481,19 @@ fn time_manifest_check(m: &Json) -> (bool, String) {
     use crate::timecube::{parse_label, Grain};
     let s = |k: &str| m.get(k).and_then(Json::as_str);
     let mut bad = Vec::new();
-    match Grain::new(s("period_type").unwrap_or(""), m.get("bucket_hours").and_then(Json::as_i64)) {
+    match Grain::new(
+        s("period_type").unwrap_or(""),
+        m.get("bucket_hours").and_then(Json::as_i64),
+    ) {
         Err(e) => bad.push(e.to_string()),
         Ok(g) => match (
             parse_label(s("period_start").unwrap_or(""), &g),
             parse_label(s("period_end").unwrap_or(""), &g),
         ) {
             (Ok(a), Ok(b)) if a < b => {}
-            (Ok(_), Ok(_)) => bad.push("period_start must be before period_end (half-open, not empty)".into()),
+            (Ok(_), Ok(_)) => {
+                bad.push("period_start must be before period_end (half-open, not empty)".into())
+            }
             (a, b) => bad.extend(a.err().into_iter().chain(b.err()).map(|e| e.to_string())),
         },
     }
@@ -490,8 +506,12 @@ fn time_manifest_check(m: &Json) -> (bool, String) {
     } else {
         serde_json::json!(["gid", "period"])
     };
-    if m.pointer("/identity/unique_gid") != Some(&Json::Bool(false)) || m.pointer("/identity/unique_key") != Some(&key) {
-        bad.push(format!("identity must have unique_gid false and unique_key {key}"));
+    if m.pointer("/identity/unique_gid") != Some(&Json::Bool(false))
+        || m.pointer("/identity/unique_key") != Some(&key)
+    {
+        bad.push(format!(
+            "identity must have unique_gid false and unique_key {key}"
+        ));
     }
     if m.pointer("/storage/sorted_by") != Some(&key) {
         bad.push(format!("storage.sorted_by must be {key}"));
@@ -506,7 +526,10 @@ fn time_manifest_check(m: &Json) -> (bool, String) {
         bad.push("period is reserved and cannot be a value field".into());
     }
     if bad.is_empty() {
-        (true, "period type, range, timezone, identity and sort order are valid".into())
+        (
+            true,
+            "period type, range, timezone, identity and sort order are valid".into(),
+        )
     } else {
         (false, bad.join("; "))
     }
@@ -583,7 +606,10 @@ pub fn plan_stats(p: &Params) -> Result<Plan, E> {
         return Err("cell_dataset_stats needs the value columns of the cell manifest".into());
     }
     // whole cube: every period and every stored vintage (as the Iceberg manifest metrics count them)
-    let from = format!("read_cell_dataset({}, period := 'all', vintage := 'all')", lit(&root));
+    let from = format!(
+        "read_cell_dataset({}, period := 'all', vintage := 'all')",
+        lit(&root)
+    );
     let scan = |names: &[&(String, String)]| -> Result<HashMap<String, ScanStats>, E> {
         if names.is_empty() {
             return Ok(HashMap::new());

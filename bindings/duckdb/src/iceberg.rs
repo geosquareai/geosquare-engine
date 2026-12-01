@@ -123,13 +123,30 @@ fn kv_bytes(pairs: &[(i64, Vec<u8>)]) -> V {
 /// integral `0` (which alter_cell_dataset up to 0.2.0 wrote). Applied to every schema before a
 /// metadata file is written, so any later write, metadata update or tag repairs such a table.
 pub fn normalize_defaults(meta: &mut Json) {
-    for schema in meta.get_mut("schemas").and_then(Json::as_array_mut).into_iter().flatten() {
-        for f in schema.get_mut("fields").and_then(Json::as_array_mut).into_iter().flatten() {
-            if !matches!(f.get("type").and_then(Json::as_str), Some("double" | "float")) {
+    for schema in meta
+        .get_mut("schemas")
+        .and_then(Json::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        for f in schema
+            .get_mut("fields")
+            .and_then(Json::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if !matches!(
+                f.get("type").and_then(Json::as_str),
+                Some("double" | "float")
+            ) {
                 continue;
             }
             for k in ["initial-default", "write-default"] {
-                if let Some(v) = f.get(k).filter(|v| v.is_i64() || v.is_u64()).and_then(Json::as_f64) {
+                if let Some(v) = f
+                    .get(k)
+                    .filter(|v| v.is_i64() || v.is_u64())
+                    .and_then(Json::as_f64)
+                {
                     f[k] = json!(v);
                 }
             }
@@ -352,7 +369,9 @@ pub fn bound_bytes(ty: &str, text: &str) -> Option<Vec<u8>> {
     match ty {
         "int" | "date" => text.parse::<i32>().ok().map(|v| v.to_le_bytes().to_vec()),
         // timestamps: microseconds since 1970-01-01 (the writer asks DuckDB for epoch_us)
-        "long" | "timestamp" | "timestamptz" => text.parse::<i64>().ok().map(|v| v.to_le_bytes().to_vec()),
+        "long" | "timestamp" | "timestamptz" => {
+            text.parse::<i64>().ok().map(|v| v.to_le_bytes().to_vec())
+        }
         "float" => text
             .parse::<f32>()
             .ok()

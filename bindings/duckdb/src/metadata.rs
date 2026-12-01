@@ -117,7 +117,8 @@ pub struct Extra {
 }
 
 /// Keys of the governance block.
-pub const GOVERNANCE_KEYS: [&str; 5] = ["owner", "source_name", "license", "share_policy", "refresh"];
+pub const GOVERNANCE_KEYS: [&str; 5] =
+    ["owner", "source_name", "license", "share_policy", "refresh"];
 
 /// `properties := '{"gsq.card_version": "3", ...}'`: keys must start with `gsq.`; values are
 /// text (numbers and booleans are written as text, as Iceberg properties are strings) or null
@@ -139,7 +140,12 @@ pub fn parse_properties(text: Option<String>) -> Result<Map<String, Json>, E> {
             Json::String(_) | Json::Null => v,
             Json::Number(n) => Json::String(n.to_string()),
             Json::Bool(b) => Json::String(b.to_string()),
-            _ => return Err(format!("property {k:?}: the value must be text, a number, a boolean or null").into()),
+            _ => {
+                return Err(format!(
+                    "property {k:?}: the value must be text, a number, a boolean or null"
+                )
+                .into())
+            }
         };
         out.insert(k, v);
     }
@@ -226,13 +232,26 @@ pub fn is_v11(manifest: &Json) -> bool {
 
 /// The stored parent rule and weight of `column`: the manifest value field (1.1), else the
 /// dataset_info column entry (1.0).
-pub fn stored_rule(manifest: &Json, info: Option<&Json>, column: &str) -> (Option<String>, Option<String>) {
+pub fn stored_rule(
+    manifest: &Json,
+    info: Option<&Json>,
+    column: &str,
+) -> (Option<String>, Option<String>) {
     let field = manifest
         .get("value_fields")
         .and_then(Json::as_array)
-        .and_then(|a| a.iter().find(|f| f.get("name").and_then(Json::as_str) == Some(column)));
-    let text = |v: Option<&Json>, k: &str| v.and_then(|v| v.get(k)).and_then(Json::as_str).map(str::to_string);
-    let col = info.and_then(|i| i.get("columns")).and_then(|c| c.get(column));
+        .and_then(|a| {
+            a.iter()
+                .find(|f| f.get("name").and_then(Json::as_str) == Some(column))
+        });
+    let text = |v: Option<&Json>, k: &str| {
+        v.and_then(|v| v.get(k))
+            .and_then(Json::as_str)
+            .map(str::to_string)
+    };
+    let col = info
+        .and_then(|i| i.get("columns"))
+        .and_then(|c| c.get(column));
     (
         text(field, "space_aggregation").or_else(|| text(col, "space_aggregation")),
         text(field, "space_weight").or_else(|| text(col, "space_weight")),
@@ -249,7 +268,11 @@ fn apply_rules(manifest: &mut Json, e: &Extra, prev_info: Option<&Json>) -> Resu
         return Ok(());
     }
     let snapshot = manifest.clone();
-    let fields: Vec<Json> = snapshot.get("value_fields").and_then(Json::as_array).cloned().unwrap_or_default();
+    let fields: Vec<Json> = snapshot
+        .get("value_fields")
+        .and_then(Json::as_array)
+        .cloned()
+        .unwrap_or_default();
     let sem_of = |n: &str| {
         fields
             .iter()
@@ -258,9 +281,18 @@ fn apply_rules(manifest: &mut Json, e: &Extra, prev_info: Option<&Json>) -> Resu
             .and_then(Json::as_str)
             .map(str::to_ascii_uppercase)
     };
-    for k in e.space_aggregation.map.iter().chain(&e.space_weight.map).map(|(k, _)| k) {
+    for k in e
+        .space_aggregation
+        .map
+        .iter()
+        .chain(&e.space_weight.map)
+        .map(|(k, _)| k)
+    {
         if !k.contains('*') && sem_of(k).is_none() {
-            return Err(format!("space_aggregation / space_weight name {k:?}, which is not a value column").into());
+            return Err(format!(
+                "space_aggregation / space_weight name {k:?}, which is not a value column"
+            )
+            .into());
         }
     }
     let v11 = is_v11(&snapshot);
@@ -293,9 +325,16 @@ fn apply_rules(manifest: &mut Json, e: &Extra, prev_info: Option<&Json>) -> Resu
         out.push((name.to_string(), rule, weight));
     }
     if v11 {
-        if let Some(fs) = manifest.get_mut("value_fields").and_then(Json::as_array_mut) {
+        if let Some(fs) = manifest
+            .get_mut("value_fields")
+            .and_then(Json::as_array_mut)
+        {
             for f in fs {
-                let name = f.get("name").and_then(Json::as_str).unwrap_or("").to_string();
+                let name = f
+                    .get("name")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 if let Some((_, r, w)) = out.iter().find(|(n, _, _)| *n == name) {
                     f["space_aggregation"] = json!(r);
                     f["space_weight"] = json!(w);
@@ -387,7 +426,11 @@ pub fn info(prev: Option<&Json>, manifest: &Json, e: &Extra) -> Json {
     out["columns"] = Json::Object(columns);
     // Governance of datasets whose manifest has no place for it (1.0, time cubes).
     if !is_v11(manifest) && !e.governance.is_empty() {
-        let mut g = out.get("governance").and_then(Json::as_object).cloned().unwrap_or_default();
+        let mut g = out
+            .get("governance")
+            .and_then(Json::as_object)
+            .cloned()
+            .unwrap_or_default();
         for (k, v) in &e.governance {
             g.insert(k.clone(), v.clone());
         }
@@ -401,7 +444,11 @@ pub fn info_properties(info: &mut Json, e: &Extra) {
     if e.properties.is_empty() || !info.is_object() {
         return;
     }
-    let mut p = info.get("properties").and_then(Json::as_object).cloned().unwrap_or_default();
+    let mut p = info
+        .get("properties")
+        .and_then(Json::as_object)
+        .cloned()
+        .unwrap_or_default();
     for (k, v) in &e.properties {
         if v.is_null() {
             p.remove(k);

@@ -454,10 +454,17 @@ impl Table {
 
 /// Live data files of several manifests, in order. Manifests not in the cache yet are read in
 /// parallel on free pool connections (each is one sequential round trip otherwise).
-fn manifests_files(lease: &Lease, t: &Table, ms: &[&Manifest]) -> Result<Vec<Option<Arc<Vec<DataFile>>>>, E> {
+fn manifests_files(
+    lease: &Lease,
+    t: &Table,
+    ms: &[&Manifest],
+) -> Result<Vec<Option<Arc<Vec<DataFile>>>>, E> {
     let missing: Vec<&Manifest> = {
         let cache = manifests().lock().unwrap();
-        ms.iter().filter(|m| !cache.contains_key(&m.path)).copied().collect()
+        ms.iter()
+            .filter(|m| !cache.contains_key(&m.path))
+            .copied()
+            .collect()
     };
     if missing.len() > 1 {
         sql::par_best(lease, missing, 16, |l, m| {

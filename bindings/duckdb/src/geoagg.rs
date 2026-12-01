@@ -43,17 +43,28 @@ fn pick(list: &str, order: &str) -> String {
 
 pub fn plan(p: &Params) -> Result<Plan, E> {
     let query = p.pos_text(0, "query")?;
-    let code = p.text("domain_code").ok_or("aggregate_geometries_to_cells needs domain_code := 'ID'")?;
+    let code = p
+        .text("domain_code")
+        .ok_or("aggregate_geometries_to_cells needs domain_code := 'ID'")?;
     let d = crate::grid::domain_by_code(&code).map_err(|e| e.to_string())?;
-    let level = p.int("level").ok_or("aggregate_geometries_to_cells needs level := <0..14>")?;
+    let level = p
+        .int("level")
+        .ok_or("aggregate_geometries_to_cells needs level := <0..14>")?;
     if !(0..=14).contains(&level) {
         return Err("level must be 0 to 14".into());
     }
-    let geom_col = p.text("geometry_column").unwrap_or_else(|| "geometry".into());
+    let geom_col = p
+        .text("geometry_column")
+        .unwrap_or_else(|| "geometry".into());
     let crs = p.text("source_crs").unwrap_or_else(|| "EPSG:4326".into());
     let id_col = p.text("id_column");
-    let category_rule = p.text("category_rule").unwrap_or_else(|| "majority_weighted".into());
-    if !matches!(category_rule.as_str(), "majority_weighted" | "centroid_category") {
+    let category_rule = p
+        .text("category_rule")
+        .unwrap_or_else(|| "majority_weighted".into());
+    if !matches!(
+        category_rule.as_str(),
+        "majority_weighted" | "centroid_category"
+    ) {
         return Err("category_rule must be 'majority_weighted' or 'centroid_category'".into());
     }
     let semantics = PerColumn::parse(p.text("value_semantics"), "value_semantics")?;
@@ -63,12 +74,18 @@ pub fn plan(p: &Params) -> Result<Plan, E> {
     let orders = json_map(p.text("ordinal_order"), "ordinal_order")?;
 
     let lease = sql::lease()?;
-    let cols: Vec<String> = sql::query_text_on(&lease, &format!("SELECT column_name FROM (DESCRIBE {query})"))?
-        .into_iter()
-        .filter_map(|r| r.into_iter().next().flatten())
-        .collect();
+    let cols: Vec<String> = sql::query_text_on(
+        &lease,
+        &format!("SELECT column_name FROM (DESCRIBE {query})"),
+    )?
+    .into_iter()
+    .filter_map(|r| r.into_iter().next().flatten())
+    .collect();
     if !cols.contains(&geom_col) {
-        return Err(format!("the query has no geometry column {geom_col:?} (geometry_column := ...)").into());
+        return Err(format!(
+            "the query has no geometry column {geom_col:?} (geometry_column := ...)"
+        )
+        .into());
     }
     let mut parts: Vec<&str> = Vec::new();
     for (k, v) in rate_parts.iter().chain(ranges.iter()) {
@@ -78,7 +95,11 @@ pub fn plan(p: &Params) -> Result<Plan, E> {
                 return Err(format!("column {c:?} of {k:?} is not in the query").into());
             }
         }
-        parts.extend(cols.iter().filter(|c| **c == a || **c == b).map(String::as_str));
+        parts.extend(
+            cols.iter()
+                .filter(|c| **c == a || **c == b)
+                .map(String::as_str),
+        );
     }
     let r = |c: &str| format!("x.{}", ident(c));
     let mut aggs: Vec<String> = Vec::new();
@@ -143,7 +164,11 @@ pub fn plan(p: &Params) -> Result<Plan, E> {
     }
     // As the reference: contribution records (a point is one record), not distinct features.
     let feature = "CAST(sum(x.__c.records) AS BIGINT)";
-    let aggs = if aggs.is_empty() { String::new() } else { format!("{}, ", aggs.join(", ")) };
+    let aggs = if aggs.is_empty() {
+        String::new()
+    } else {
+        format!("{}, ", aggs.join(", "))
+    };
     let grouped = format!(
         "WITH f AS (SELECT *, row_number() OVER () AS __fid FROM ({query})), \
          x AS (SELECT f.*, unnest(geometry_to_cells({}, CAST(f.{} AS VARCHAR), {level}, {}{boundary})) AS __c FROM f WHERE f.{} IS NOT NULL) \
@@ -157,6 +182,9 @@ pub fn plan(p: &Params) -> Result<Plan, E> {
         format!("{grouped} ORDER BY 2")
     } else {
         let extras = extras.iter().map(|e| format!(", {e}")).collect::<String>();
-        format!("SELECT * REPLACE ({}){extras} FROM ({grouped}) AS g ORDER BY packed_id", picks.join(", "))
+        format!(
+            "SELECT * REPLACE ({}){extras} FROM ({grouped}) AS g ORDER BY packed_id",
+            picks.join(", ")
+        )
     }))
 }

@@ -12,6 +12,7 @@
 //! tables can opt out with `embed_manifest := false`; the table property holds it), and files
 //! are zstd-compressed with small row groups so packed_id ranges prune well.
 
+use crate::timecube::Grain;
 use crate::{
     dataset::{self, join, MANIFEST_FILE, MANIFEST_KEY, PREFIX_INDEX_FILE},
     grid::{domain_by_code, level_u8},
@@ -21,7 +22,6 @@ use crate::{
     sql::{self, ident, lit, Lease, Params, Plan, E},
     storage::{is_local, local, S3Params, Storage},
 };
-use crate::timecube::Grain;
 use geosquare_core::{codec, domain::Domain, packing, topology};
 use serde_json::{json, Value as Json};
 use std::{
@@ -175,7 +175,12 @@ fn chunk_width(name: &str, grain: &Grain) -> Result<usize, E> {
         "day" => 10,
         // one period per chunk (written by week cubes chunked finer than a year)
         "period" => grain.width(),
-        other => return Err(format!("time_chunk must be 'none', 'year', 'month' or 'day'; received {other:?}").into()),
+        other => {
+            return Err(format!(
+                "time_chunk must be 'none', 'year', 'month' or 'day'; received {other:?}"
+            )
+            .into())
+        }
     };
     Ok(match grain.kind {
         // Week labels start with their ISO week-year: chunk by that year, or one week per file.
@@ -214,7 +219,16 @@ const MANIFEST_FILES: usize = 128;
 // `period` (time cubes): its bounds let readers skip files outside a period range.
 // `period_start`, `period_end`, `vintage_date` (opt-in time columns): bounds let other engines
 // prune files by time.
-const KEY_COLUMNS: [&str; 8] = ["packed_id", "gid", "x_idx", "y_idx", "period", "period_start", "period_end", "vintage_date"];
+const KEY_COLUMNS: [&str; 8] = [
+    "packed_id",
+    "gid",
+    "x_idx",
+    "y_idx",
+    "period",
+    "period_start",
+    "period_end",
+    "vintage_date",
+];
 
 pub(crate) fn s3_params_pub(p: &Params) -> S3Params {
     s3_params(p)
@@ -304,7 +318,9 @@ pub fn plan_write(p: &Params) -> Result<Plan, E> {
         time: match p.text("period_type") {
             Some(t) => {
                 let grain = Grain::parse(&t, p.int("bucket_hours"))?;
-                let chunk = p.text("time_chunk").unwrap_or_else(|| default_chunk(&grain).into());
+                let chunk = p
+                    .text("time_chunk")
+                    .unwrap_or_else(|| default_chunk(&grain).into());
                 Some(TimeOpt {
                     chunk: chunk_width(&chunk.to_ascii_lowercase(), &grain)?,
                     grain,
@@ -314,7 +330,13 @@ pub fn plan_write(p: &Params) -> Result<Plan, E> {
                 })
             }
             None => {
-                for k in ["bucket_hours", "period_start", "period_end", "time_chunk", "time_aggregation"] {
+                for k in [
+                    "bucket_hours",
+                    "period_start",
+                    "period_end",
+                    "time_chunk",
+                    "time_aggregation",
+                ] {
                     if p.get(k).is_some() {
                         return Err(format!("{k} is for time cubes: pass period_type := 'day' (or year, month, hour)").into());
                     }
@@ -866,13 +888,22 @@ struct Relayout {
 fn compact(path: &str, r: &Relayout, s3: &S3Params) -> Result<Vec<Vec<Option<String>>>, E> {
     let lease = sql::lease()?;
     let root = path.trim_end_matches('/').to_string();
-    let target = r.target.as_deref().map(|t| t.trim_end_matches('/').to_string());
+    let target = r
+        .target
+        .as_deref()
+        .map(|t| t.trim_end_matches('/').to_string());
     if let Some(t) = &target {
         if t == &root {
-            return Err("target is the dataset itself: leave target out to compact in place".into());
+            return Err(
+                "target is the dataset itself: leave target out to compact in place".into(),
+            );
         }
         let used = |pattern: String| -> Result<bool, E> {
-            Ok(!sql::query_text_on(&lease, &format!("SELECT file FROM glob({}) LIMIT 1", lit(&pattern)))?.is_empty())
+            Ok(!sql::query_text_on(
+                &lease,
+                &format!("SELECT file FROM glob({}) LIMIT 1", lit(&pattern)),
+            )?
+            .is_empty())
         };
         if used(join(t, "*"))? || used(join(t, "*/*"))? {
             return Err(format!("target {t} already exists; compact into a new location").into());
@@ -910,7 +941,10 @@ fn compact(path: &str, r: &Relayout, s3: &S3Params) -> Result<Vec<Vec<Option<Str
     let (mode, prev, embed_manifest, properties) = match &target {
         None => ("overwrite", None, None, Default::default()),
         Some(_) => {
-            let props = dataset::properties_of(&lease, &src, &info)?.as_object().cloned().unwrap_or_default();
+            let props = dataset::properties_of(&lease, &src, &info)?
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
             let embed = match &src.layout {
                 dataset::Layout::Iceberg { metadata } => Some(
                     dataset::metadata_json(&lease, metadata)?
@@ -920,7 +954,12 @@ fn compact(path: &str, r: &Relayout, s3: &S3Params) -> Result<Vec<Vec<Option<Str
                 ),
                 _ => None,
             };
-            ("create", Some((manifest.clone(), info.clone())), embed, props)
+            (
+                "create",
+                Some((manifest.clone(), info.clone())),
+                embed,
+                props,
+            )
         }
     };
     let o = Options {
@@ -928,7 +967,9 @@ fn compact(path: &str, r: &Relayout, s3: &S3Params) -> Result<Vec<Vec<Option<Str
         mode: mode.into(),
         domain_code: text(manifest.get("domain_code")),
         level: None,
-        partition_level: r.partition_level.or_else(|| current_partition_level(&manifest)),
+        partition_level: r
+            .partition_level
+            .or_else(|| current_partition_level(&manifest)),
         row_group_size: r.row_group_size,
         page_index: r.page_index,
         write_page_index: false,
@@ -974,7 +1015,9 @@ fn compact(path: &str, r: &Relayout, s3: &S3Params) -> Result<Vec<Vec<Option<Str
         version: "1.0".into(),
         gov: Default::default(),
         // A manifest 1.1 compact extent is written again (same cells), not dropped.
-        compact_extent: manifest.pointer("/extent/compact_set_path").is_some_and(Json::is_string),
+        compact_extent: manifest
+            .pointer("/extent/compact_set_path")
+            .is_some_and(Json::is_string),
         embed_manifest,
         default_period: None,
         // Kept from the dataset by inherit_time.
@@ -988,12 +1031,28 @@ fn compact(path: &str, r: &Relayout, s3: &S3Params) -> Result<Vec<Vec<Option<Str
     };
     // period := 'all', vintage := 'all': a time cube is compacted whole, not only its latest
     // period or vintages.
-    let query = format!("SELECT * FROM read_cell_dataset({}, period := 'all', vintage := 'all')", lit(&root));
+    let query = format!(
+        "SELECT * FROM read_cell_dataset({}, period := 'all', vintage := 'all')",
+        lit(&root)
+    );
     match (&target, r.block_mb, &src.layout) {
         (Some(t), Some(mb), dataset::Layout::Iceberg { metadata }) => {
-            let level = manifest.get("level").and_then(Json::as_i64).ok_or("the manifest has no level")? as u8;
-            let pl = o.partition_level.map_or(Ok(default_partition_level(level)), |l| level_u8(l as i32))?;
-            compact_blocks(&lease, &root, metadata, t, &o, truncate_width(level, pl), mb)
+            let level = manifest
+                .get("level")
+                .and_then(Json::as_i64)
+                .ok_or("the manifest has no level")? as u8;
+            let pl = o
+                .partition_level
+                .map_or(Ok(default_partition_level(level)), |l| level_u8(l as i32))?;
+            compact_blocks(
+                &lease,
+                &root,
+                metadata,
+                t,
+                &o,
+                truncate_width(level, pl),
+                mb,
+            )
         }
         (_, Some(_), _) => Err("block_mb is for compacting an Iceberg table into a target".into()),
         _ => write(&query, target.as_deref().unwrap_or(&root), &o),
@@ -1059,7 +1118,10 @@ fn compact_blocks(
         }
     }
     if blocks.is_empty() {
-        let query = format!("SELECT * FROM read_cell_dataset({}, period := 'all', vintage := 'all')", lit(root));
+        let query = format!(
+            "SELECT * FROM read_cell_dataset({}, period := 'all', vintage := 'all')",
+            lit(root)
+        );
         return write(&query, target, o);
     }
     let (mut files_written, mut rows_written, mut last) = (0i64, 0i64, None);
@@ -1076,8 +1138,18 @@ fn compact_blocks(
         );
         let r = write(&query, target, &ob)?;
         if let Some(row) = r.into_iter().next() {
-            files_written += row.get(2).cloned().flatten().and_then(|v| v.parse().ok()).unwrap_or(0);
-            rows_written += row.get(3).cloned().flatten().and_then(|v| v.parse().ok()).unwrap_or(0);
+            files_written += row
+                .get(2)
+                .cloned()
+                .flatten()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            rows_written += row
+                .get(3)
+                .cloned()
+                .flatten()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
             last = row.get(1).cloned().flatten();
         }
     }
@@ -1106,7 +1178,10 @@ fn stage(lease: &Lease, query: &str, o: &Options) -> Result<Staged, E> {
         return Err(format!("column {c:?} is a reserved cell-dataset name; rename it").into());
     }
     if o.time.is_some() && !has("period") {
-        return Err("a time cube needs a period column (labels such as 2026-11-19; pass period_type)".into());
+        return Err(
+            "a time cube needs a period column (labels such as 2026-11-19; pass period_type)"
+                .into(),
+        );
     }
     let domain = match &o.domain_code {
         Some(c) => domain_by_code(c)?,
@@ -1161,7 +1236,9 @@ fn stage(lease: &Lease, query: &str, o: &Options) -> Result<Staged, E> {
         if c == "gid" || c == "packed_id" {
             continue;
         }
-        if (bounds && BOUND_COLUMNS.contains(&c.as_str())) || (vintages && VINTAGE_COLUMNS.contains(&c.as_str())) {
+        if (bounds && BOUND_COLUMNS.contains(&c.as_str()))
+            || (vintages && VINTAGE_COLUMNS.contains(&c.as_str()))
+        {
             continue;
         }
         // A rollup value stays NULL where no child has data (median: fewer than 3 children).
@@ -1192,7 +1269,11 @@ fn stage(lease: &Lease, query: &str, o: &Options) -> Result<Staged, E> {
     // vintages: vintage_date from the query (else the parameter, else today UTC), ingested_at
     // the time of this write, is_revision when an older vintage of the cell and period is in
     // the batch (write_iceberg adds the table's rows when appending).
-    let mut order = if o.time.is_some() { ", period".to_string() } else { String::new() };
+    let mut order = if o.time.is_some() {
+        ", period".to_string()
+    } else {
+        String::new()
+    };
     let mut outer = String::new();
     if vintages {
         let fallback = o.vintage_date.clone().unwrap_or_else(|| today_utc());
@@ -1204,7 +1285,10 @@ fn stage(lease: &Lease, query: &str, o: &Options) -> Result<Staged, E> {
         select.push(if keep_ingested {
             "CAST(ingested_at AS TIMESTAMP) AS ingested_at".to_string()
         } else {
-            format!("TIMESTAMP {} AS ingested_at", lit(&timestamp_text(now_ms())))
+            format!(
+                "TIMESTAMP {} AS ingested_at",
+                lit(&timestamp_text(now_ms()))
+            )
         });
         outer = ", vintage_date > min(vintage_date) OVER (PARTITION BY packed_id, period) AS is_revision".into();
         order.push_str(", vintage_date");
@@ -1218,9 +1302,16 @@ fn stage(lease: &Lease, query: &str, o: &Options) -> Result<Staged, E> {
         ),
     )?;
     if vintages {
-        let r = one_row(lease, &format!("SELECT count(*) FILTER (WHERE vintage_date IS NULL) FROM {stage}"))?;
+        let r = one_row(
+            lease,
+            &format!("SELECT count(*) FILTER (WHERE vintage_date IS NULL) FROM {stage}"),
+        )?;
         if num(&r[0]) > 0 {
-            return Err(format!("{} rows have no vintage_date (the date the source published the value)", num(&r[0])).into());
+            return Err(format!(
+                "{} rows have no vintage_date (the date the source published the value)",
+                num(&r[0])
+            )
+            .into());
         }
     }
 
@@ -1315,7 +1406,10 @@ fn st_vintages(lease: &Lease, stage: &str) -> Result<bool, E> {
 
 /// Today's date in UTC, `YYYY-MM-DD`.
 fn today_utc() -> String {
-    crate::timecube::label_at(now_ms().div_euclid(1000), &Grain::new("day", None).expect("day"))
+    crate::timecube::label_at(
+        now_ms().div_euclid(1000),
+        &Grain::new("day", None).expect("day"),
+    )
 }
 
 /// `YYYY-MM-DD HH:MM:SS.mmm` (UTC) of epoch milliseconds, for a TIMESTAMP literal.
@@ -1323,7 +1417,13 @@ pub(crate) fn timestamp_text(ms: i64) -> String {
     let s = ms.div_euclid(1000);
     let day = crate::timecube::label_at(s, &Grain::new("day", None).expect("day"));
     let r = s.rem_euclid(86_400);
-    format!("{day} {:02}:{:02}:{:02}.{:03}", r / 3600, r % 3600 / 60, r % 60, ms.rem_euclid(1000))
+    format!(
+        "{day} {:02}:{:02}:{:02}.{:03}",
+        r / 3600,
+        r % 3600 / 60,
+        r % 60,
+        ms.rem_euclid(1000)
+    )
 }
 
 /// Check the periods of the staged rows (labels, range, one row per (cell, period)) and
@@ -1344,13 +1444,25 @@ fn stage_time(lease: &Lease, stage: &str, t: &TimeOpt, n: i64) -> Result<StagedT
     if num(&r[1]) > 0 {
         let bad = one_row(
             lease,
-            &format!("SELECT any_value(period) FROM {stage} WHERE NOT period_valid(period, {spec})"),
+            &format!(
+                "SELECT any_value(period) FROM {stage} WHERE NOT period_valid(period, {spec})"
+            ),
         )?;
         let example = bad[0].clone().unwrap_or_default();
-        let why = parse_label(&example, &t.grain).err().map_or(String::new(), |e| e.to_string());
-        return Err(format!("{} rows have a period that is not a {} label, e.g. {why}", num(&r[1]), t.grain.spec()).into());
+        let why = parse_label(&example, &t.grain)
+            .err()
+            .map_or(String::new(), |e| e.to_string());
+        return Err(format!(
+            "{} rows have a period that is not a {} label, e.g. {why}",
+            num(&r[1]),
+            t.grain.spec()
+        )
+        .into());
     }
-    let (lo, hi) = (r[2].clone().unwrap_or_default(), r[3].clone().unwrap_or_default());
+    let (lo, hi) = (
+        r[2].clone().unwrap_or_default(),
+        r[3].clone().unwrap_or_default(),
+    );
     let start = match &t.start {
         Some(s) => {
             parse_label(s, &t.grain).map_err(|e| format!("period_start: {e}"))?;
@@ -1372,8 +1484,15 @@ fn stage_time(lease: &Lease, stage: &str, t: &TimeOpt, n: i64) -> Result<StagedT
         return Err(format!("periods {lo} to {hi} are not all inside [{start}, {end})").into());
     }
     let vintages = st_vintages(lease, stage)?;
-    let key = if vintages { "packed_id, period, vintage_date" } else { "packed_id, period" };
-    let distinct = num(&one_row(lease, &format!("SELECT count(*) FROM (SELECT DISTINCT {key} FROM {stage})"))?[0]);
+    let key = if vintages {
+        "packed_id, period, vintage_date"
+    } else {
+        "packed_id, period"
+    };
+    let distinct = num(&one_row(
+        lease,
+        &format!("SELECT count(*) FROM (SELECT DISTINCT {key} FROM {stage})"),
+    )?[0]);
     if distinct != n {
         return Err(if vintages {
             format!(
@@ -1539,7 +1658,10 @@ fn manifest(
     if let Some(t) = &st.time {
         time_manifest(&mut m, t, o)?;
     } else if o.default_period.is_some() {
-        return Err("default_period is for time cubes: pass period_type := 'day' (or year, month, hour)".into());
+        return Err(
+            "default_period is for time cubes: pass period_type := 'day' (or year, month, hour)"
+                .into(),
+        );
     }
     if let Some(f) = facts {
         let prev = o.prev.as_ref().map(|(p, _)| p);
@@ -1554,7 +1676,11 @@ fn manifest(
 /// with `time_aggregation` per value field and, when appending, the union of both ranges.
 fn time_manifest(m: &mut Json, t: &StagedTime, o: &Options) -> Result<(), E> {
     let (mut start, mut end) = (t.start.clone(), t.end.clone());
-    let prev = o.prev.as_ref().map(|(p, _)| p).filter(|_| o.mode != "overwrite");
+    let prev = o
+        .prev
+        .as_ref()
+        .map(|(p, _)| p)
+        .filter(|_| o.mode != "overwrite");
     if let Some(p) = prev {
         if let (Some(a), Some(b)) = (
             p.get("period_start").and_then(Json::as_str),
@@ -1573,8 +1699,14 @@ fn time_manifest(m: &mut Json, t: &StagedTime, o: &Options) -> Result<(), E> {
     // default_period: the period a read without period parameters returns (else the latest).
     // Given: checked against the range; 'latest' clears it. Not given: the dataset's is kept
     // while it lies in the new range (appends never move it).
-    let kept = o.prev.as_ref().and_then(|(p, _)| p.get("default_period")).and_then(Json::as_str).map(str::to_string);
-    let inside = |d: &str| crate::timequery::check_default(d, &t.grain, Some(&start), Some(&end)).is_ok();
+    let kept = o
+        .prev
+        .as_ref()
+        .and_then(|(p, _)| p.get("default_period"))
+        .and_then(Json::as_str)
+        .map(str::to_string);
+    let inside =
+        |d: &str| crate::timequery::check_default(d, &t.grain, Some(&start), Some(&end)).is_ok();
     let default = match o.default_period.as_deref() {
         Some(x) if x.eq_ignore_ascii_case("latest") => None,
         Some(x) => {
@@ -1621,21 +1753,33 @@ fn time_manifest(m: &mut Json, t: &StagedTime, o: &Options) -> Result<(), E> {
         }
     }
     // time_aggregation: the parameter (word or {column: rule}), else what the dataset had.
-    let map = match t.aggregation.as_deref().map(str::trim) {
-        Some(x) if x.starts_with('{') => match serde_json::from_str::<Json>(x) {
-            Ok(Json::Object(m)) => Some(m),
-            _ => return Err("time_aggregation must be mean, min, max, sum or a JSON object {column: rule}".into()),
-        },
-        _ => None,
-    };
+    let map =
+        match t.aggregation.as_deref().map(str::trim) {
+            Some(x) if x.starts_with('{') => match serde_json::from_str::<Json>(x) {
+                Ok(Json::Object(m)) => Some(m),
+                _ => return Err(
+                    "time_aggregation must be mean, min, max, sum or a JSON object {column: rule}"
+                        .into(),
+                ),
+            },
+            _ => None,
+        };
     let kept = |name: &str| -> Option<Json> {
-        prev?.get("value_fields")?.as_array()?.iter()
+        prev?
+            .get("value_fields")?
+            .as_array()?
+            .iter()
             .find(|f| f.get("name").and_then(Json::as_str) == Some(name))?
-            .get("time_aggregation").cloned()
+            .get("time_aggregation")
+            .cloned()
     };
     if let Some(fields) = m.get_mut("value_fields").and_then(Json::as_array_mut) {
         for f in fields {
-            let name = f.get("name").and_then(Json::as_str).unwrap_or("").to_string();
+            let name = f
+                .get("name")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_string();
             let measurement = f.get("semantics").and_then(Json::as_str) == Some("MEASUREMENT");
             let given = match (&map, &t.aggregation) {
                 (Some(m), _) => m.get(&name).and_then(Json::as_str).map(str::to_string),
@@ -1644,7 +1788,10 @@ fn time_manifest(m: &mut Json, t: &StagedTime, o: &Options) -> Result<(), E> {
             };
             if let Some(g) = &given {
                 if !matches!(g.as_str(), "mean" | "min" | "max" | "sum") {
-                    return Err(format!("time_aggregation of {name} must be mean, min, max or sum; received {g:?}").into());
+                    return Err(format!(
+                        "time_aggregation of {name} must be mean, min, max or sum; received {g:?}"
+                    )
+                    .into());
                 }
             }
             f["time_aggregation"] = match given {
@@ -1756,10 +1903,17 @@ fn is_numeric_semantics(s: &str) -> bool {
 /// of a small file's footer, 38.7 KB of 78 KB for the 228-column people table).
 fn parquet_options(o: &Options, manifest: Option<&Json>, extra: &str) -> String {
     let kv = manifest.map_or(String::new(), |m| {
-        format!(", KV_METADATA {{{}: {}}}", lit(MANIFEST_KEY), lit(&m.to_string()))
+        format!(
+            ", KV_METADATA {{{}: {}}}",
+            lit(MANIFEST_KEY),
+            lit(&m.to_string())
+        )
     });
     let pages = if o.write_page_index {
-        format!(", WRITE_PAGE_INDEX true, DATA_PAGE_SIZE_LIMIT {}", data_page_bytes())
+        format!(
+            ", WRITE_PAGE_INDEX true, DATA_PAGE_SIZE_LIMIT {}",
+            data_page_bytes()
+        )
     } else {
         String::new()
     };
@@ -1782,8 +1936,11 @@ fn data_page_bytes() -> i64 {
 /// Whether the DuckDB running the write can write the Parquet page index (2.0.1 and later; the
 /// same release reads it, `parquet_use_page_index`).
 fn page_index_supported(lease: &Lease) -> bool {
-    sql::query_text_on(lease, "SELECT 1 FROM duckdb_settings() WHERE name = 'parquet_use_page_index'")
-        .is_ok_and(|r| !r.is_empty())
+    sql::query_text_on(
+        lease,
+        "SELECT 1 FROM duckdb_settings() WHERE name = 'parquet_use_page_index'",
+    )
+    .is_ok_and(|r| !r.is_empty())
 }
 
 /// The row group size, page index and (folders) partition level of a write: given values win,
@@ -1791,22 +1948,30 @@ fn page_index_supported(lease: &Lease) -> bool {
 /// written before 0.4.0 the 0.3.0 defaults (8192 rows), then the defaults of a new dataset.
 fn resolve_layout(lease: &Lease, o: &mut Options) -> Result<(), E> {
     let prev_info = o.prev.as_ref().map(|(_, i)| i);
-    let stored_rg = prev_info.and_then(|i| i.get("row_group_size")).and_then(Json::as_i64).filter(|v| *v > 0);
+    let stored_rg = prev_info
+        .and_then(|i| i.get("row_group_size"))
+        .and_then(Json::as_i64)
+        .filter(|v| *v > 0);
     let existing = o.prev.is_some();
-    o.row_group_size = Some(
-        o.row_group_size
-            .or(stored_rg)
-            .unwrap_or(if existing { LEGACY_ROW_GROUP_SIZE } else { DEFAULT_ROW_GROUP_SIZE }),
-    );
+    o.row_group_size = Some(o.row_group_size.or(stored_rg).unwrap_or(if existing {
+        LEGACY_ROW_GROUP_SIZE
+    } else {
+        DEFAULT_ROW_GROUP_SIZE
+    }));
     let given = o.page_index;
-    let stored_pi = prev_info.and_then(|i| i.get("page_index")).and_then(Json::as_bool);
+    let stored_pi = prev_info
+        .and_then(|i| i.get("page_index"))
+        .and_then(Json::as_bool);
     o.page_index = Some(given.or(stored_pi).unwrap_or(false));
     o.write_page_index = o.page_index == Some(true) && page_index_supported(lease);
     if given == Some(true) && !o.write_page_index {
         return Err("page_index := true needs DuckDB 2.0.1 or later (WRITE_PAGE_INDEX)".into());
     }
     if o.layout == "partitioned" && o.partition_level.is_none() {
-        o.partition_level = o.prev.as_ref().and_then(|(m, _)| current_partition_level(m));
+        o.partition_level = o
+            .prev
+            .as_ref()
+            .and_then(|(m, _)| current_partition_level(m));
     }
     Ok(())
 }
@@ -1975,8 +2140,16 @@ fn inherit_time(o: &mut Options) -> Result<(), E> {
     if let Some((prev, _)) = &o.prev {
         let prev_time = prev.get("dataset_type").and_then(Json::as_str) == Some("cell_time_values");
         for (name, given, had) in [
-            ("period_bounds", &mut o.period_bounds, crate::timequery::has_bounds(Some(prev))),
-            ("vintages", &mut o.vintages, crate::timequery::keeps_vintages(Some(prev))),
+            (
+                "period_bounds",
+                &mut o.period_bounds,
+                crate::timequery::has_bounds(Some(prev)),
+            ),
+            (
+                "vintages",
+                &mut o.vintages,
+                crate::timequery::keeps_vintages(Some(prev)),
+            ),
         ] {
             match *given {
                 Some(g) if g != had && prev_time && matches!(o.mode.as_str(), "append" | "upsert") => {
@@ -2022,7 +2195,11 @@ fn inherit_time_type(o: &mut Options) -> Result<(), E> {
                 .pointer("/storage/time_chunk")
                 .and_then(Json::as_str)
                 .unwrap_or(default_chunk(&grain));
-            let keep = |k: &str| replace.then(|| prev.get(k).and_then(Json::as_str).map(str::to_string)).flatten();
+            let keep = |k: &str| {
+                replace
+                    .then(|| prev.get(k).and_then(Json::as_str).map(str::to_string))
+                    .flatten()
+            };
             o.time = Some(TimeOpt {
                 chunk: chunk_width(chunk, &grain)?,
                 grain,
@@ -2231,21 +2408,32 @@ fn facts11(
 /// when appending), canonical, as compact/cells.parquet (gid, level). Returns its path.
 fn write_compact_extent(lease: &Lease, root: &str, o: &Options) -> Result<String, E> {
     const REL: &str = "compact/cells.parquet";
-    let mut gids: Vec<String> = rows(lease, &format!("SELECT DISTINCT gid FROM {}", stage_table()))?
-        .into_iter()
-        .filter_map(|r| r.into_iter().next().flatten())
-        .collect();
+    let mut gids: Vec<String> = rows(
+        lease,
+        &format!("SELECT DISTINCT gid FROM {}", stage_table()),
+    )?
+    .into_iter()
+    .filter_map(|r| r.into_iter().next().flatten())
+    .collect();
     if o.mode != "overwrite" && o.mode != "create" {
-        let prev = o.prev.as_ref().and_then(|(m, _)| m.pointer("/extent/compact_set_path")?.as_str().map(str::to_string));
+        let prev = o.prev.as_ref().and_then(|(m, _)| {
+            m.pointer("/extent/compact_set_path")?
+                .as_str()
+                .map(str::to_string)
+        });
         if let Some(rel) = prev {
             gids.extend(
-                rows(lease, &format!("SELECT gid FROM read_parquet({})", lit(&join(root, &rel))))?
-                    .into_iter()
-                    .filter_map(|r| r.into_iter().next().flatten()),
+                rows(
+                    lease,
+                    &format!("SELECT gid FROM read_parquet({})", lit(&join(root, &rel))),
+                )?
+                .into_iter()
+                .filter_map(|r| r.into_iter().next().flatten()),
             );
         }
     }
-    let set = crate::compact::canonicalize(gids.iter().map(String::as_str)).map_err(|e| e.to_string())?;
+    let set =
+        crate::compact::canonicalize(gids.iter().map(String::as_str)).map_err(|e| e.to_string())?;
     ensure_dir(&join(root, "compact"))?;
     let source = if set.is_empty() {
         "SELECT NULL::VARCHAR AS gid, NULL::TINYINT AS level LIMIT 0".to_string()
@@ -2255,7 +2443,13 @@ fn write_compact_extent(lease: &Lease, root: &str, o: &Options) -> Result<String
             set.iter().map(|g| lit(g)).collect::<Vec<_>>().join(", ")
         )
     };
-    sql::exec_on(lease, &format!("COPY ({source}) TO {} (FORMAT parquet, COMPRESSION zstd)", lit(&join(root, REL))))?;
+    sql::exec_on(
+        lease,
+        &format!(
+            "COPY ({source}) TO {} (FORMAT parquet, COMPRESSION zstd)",
+            lit(&join(root, REL))
+        ),
+    )?;
     Ok(REL.to_string())
 }
 
@@ -2331,7 +2525,11 @@ fn write_flat_time(
     let m = manifest(st, o, vf, vec![], st.rows, None)?;
     ensure_dir(&join(root, "data"))?;
     // Opt-in columns: bounds after period, knowledge time last.
-    let bounds = if o.bounds() { ", period_start, period_end" } else { "" };
+    let bounds = if o.bounds() {
+        ", period_start, period_end"
+    } else {
+        ""
+    };
     let (knowledge, order) = if o.vintages() {
         (", vintage_date, ingested_at, is_revision", ", vintage_date")
     } else {
@@ -2361,7 +2559,9 @@ fn write_flat_time(
 }
 
 fn partition_level(st: &Staged, o: &Options) -> Result<u8, E> {
-    let l = o.partition_level.unwrap_or(default_partition_level(st.level) as i64);
+    let l = o
+        .partition_level
+        .unwrap_or(default_partition_level(st.level) as i64);
     let l = level_u8(l as i32)?;
     if l == 0 || l > st.level {
         return Err(format!(
@@ -2395,7 +2595,12 @@ fn write_partitioned(
         ),
     )?
     .into_iter()
-    .map(|r| (r[0].clone().unwrap_or_default(), r[1].clone().unwrap_or_default()))
+    .map(|r| {
+        (
+            r[0].clone().unwrap_or_default(),
+            r[1].clone().unwrap_or_default(),
+        )
+    })
     .collect();
     let mut prefixes: Vec<String> = pairs.iter().map(|(p, _)| p.clone()).collect();
     prefixes.dedup();
@@ -2407,12 +2612,18 @@ fn write_partitioned(
         let name = if chunk.is_empty() {
             "part-00000.parquet".to_string()
         } else {
-            chunk_index.entry(p.clone()).or_default().push(chunk.clone());
+            chunk_index
+                .entry(p.clone())
+                .or_default()
+                .push(chunk.clone());
             format!("period={chunk}.parquet")
         };
         let rel = format!("data/gid_prefix={p}/{name}");
         ensure_dir(&join(root, &format!("data/gid_prefix={p}")))?;
-        let time_filter = st.time.as_ref().map_or("TRUE".into(), |t| t.chunk_filter(chunk));
+        let time_filter = st
+            .time
+            .as_ref()
+            .map_or("TRUE".into(), |t| t.chunk_filter(chunk));
         specs.push(FileSpec {
             path: rel.clone(),
             predicate: format!("packed_id BETWEEN {lo} AND {hi} AND {time_filter}"),
@@ -2468,7 +2679,11 @@ fn write_partitioned(
     )?;
     if !chunk_index.is_empty() {
         // Chunk files per prefix, for readers that cannot list folders.
-        write_json(lease, &join(root, dataset::CHUNK_INDEX_FILE), &json!(chunk_index))?;
+        write_json(
+            lease,
+            &join(root, dataset::CHUNK_INDEX_FILE),
+            &json!(chunk_index),
+        )?;
     }
     Ok(vec![vec![
         Some("partitioned".into()),
@@ -2935,7 +3150,10 @@ fn write_iceberg(
         let table = crate::icefast::load(lease, root, meta_path, meta)?;
         let planned = table
             .as_ref()
-            .map(|t| t.files_for(lease, &span, None).map(|o| o.map(|v| v.into_iter().map(|f| f.path).collect::<Vec<String>>())))
+            .map(|t| {
+                t.files_for(lease, &span, None)
+                    .map(|o| o.map(|v| v.into_iter().map(|f| f.path).collect::<Vec<String>>()))
+            })
             .transpose()?
             .flatten();
         let scan = |files: &[String]| -> String {
@@ -3039,7 +3257,9 @@ fn write_iceberg(
                 if dup > 0 {
                     return Err(format!("{dup} {what} are already in the table; a table holds one row per key (use mode := 'overwrite' to replace it)").into());
                 }
-                revise(&format!("(SELECT {order} FROM {scan} WHERE packed_id BETWEEN {lo} AND {hi})"))?;
+                revise(&format!(
+                    "(SELECT {order} FROM {scan} WHERE packed_id BETWEEN {lo} AND {hi})"
+                ))?;
             }
         }
     }
@@ -3113,7 +3333,9 @@ fn write_iceberg(
         let filter = format!(
             "packed_id >= {pt} AND packed_id < {} AND {}",
             pt + width,
-            st.time.as_ref().map_or("TRUE".into(), |t| t.chunk_filter(chunk))
+            st.time
+                .as_ref()
+                .map_or("TRUE".into(), |t| t.chunk_filter(chunk))
         );
         specs.push(FileSpec {
             path: rel.clone(),
@@ -3222,7 +3444,12 @@ fn write_iceberg(
         .and_then(Json::as_str)
         .and_then(|t| serde_json::from_str(t).ok())
         // A new table compacted from another location takes the source's dataset_info.
-        .or_else(|| prev.is_none().then(|| o.prev.as_ref().map(|(_, i)| i.clone())).flatten().filter(Json::is_object));
+        .or_else(|| {
+            prev.is_none()
+                .then(|| o.prev.as_ref().map(|(_, i)| i.clone()))
+                .flatten()
+                .filter(Json::is_object)
+        });
     let mut table_info = crate::metadata::info(prev_info.as_ref(), &cell_manifest, &o.extra);
     layout_info(&mut table_info, o);
     let mut schema = iceberg::schema_json(&fields, schema_id);
@@ -3474,8 +3701,15 @@ fn write_iceberg(
         .ok_or("snapshot-log")?
         .push(json!({"snapshot-id": snapshot_id, "timestamp-ms": now}));
     // The main branch moves to the new snapshot; tags (tag_cell_dataset) stay where they are.
-    let mut refs = obj.get("refs").and_then(Json::as_object).cloned().unwrap_or_default();
-    refs.insert("main".into(), json!({"snapshot-id": snapshot_id, "type": "branch"}));
+    let mut refs = obj
+        .get("refs")
+        .and_then(Json::as_object)
+        .cloned()
+        .unwrap_or_default();
+    refs.insert(
+        "main".into(),
+        json!({"snapshot-id": snapshot_id, "type": "branch"}),
+    );
     obj.insert("refs".into(), Json::Object(refs));
     // The cell manifest describes gid-bearing tables only.
     let props = obj
@@ -3693,9 +3927,15 @@ fn alter(
         last_id += 1;
         // A double / float default must be written as a floating-point JSON number (see
         // iceberg::normalize_defaults).
-        let zero = if matches!(ice, "double" | "float") { json!(0.0) } else { json!(0) };
-        fields.push(json!({"id": last_id, "name": name, "required": false, "type": ice,
-                           "initial-default": zero, "write-default": zero}));
+        let zero = if matches!(ice, "double" | "float") {
+            json!(0.0)
+        } else {
+            json!(0)
+        };
+        fields.push(
+            json!({"id": last_id, "name": name, "required": false, "type": ice,
+                           "initial-default": zero, "write-default": zero}),
+        );
         added_fields.push((name.clone(), ice));
     }
     let new_sid = schemas
@@ -3824,7 +4064,15 @@ pub fn plan_update(p: &Params) -> Result<Plan, E> {
     }
     let s3 = s3_params(p);
     Ok(Plan::Action(
-        Box::new(move || update_metadata(&path, &extra, time_aggregation.as_deref(), default_period.as_deref(), &s3)),
+        Box::new(move || {
+            update_metadata(
+                &path,
+                &extra,
+                time_aggregation.as_deref(),
+                default_period.as_deref(),
+                &s3,
+            )
+        }),
         vec!["path".into(), "metadata".into(), "value_columns".into()],
     ))
 }
@@ -3843,7 +4091,12 @@ fn set_default_period(manifest: &mut Json, given: Option<&str>) -> Result<(), E>
         return Ok(());
     }
     let text = |k: &str| manifest.get(k).and_then(Json::as_str).map(str::to_string);
-    crate::timequery::check_default(given, &grain, text("period_start").as_deref(), text("period_end").as_deref())?;
+    crate::timequery::check_default(
+        given,
+        &grain,
+        text("period_start").as_deref(),
+        text("period_end").as_deref(),
+    )?;
     manifest["default_period"] = json!(given);
     Ok(())
 }
@@ -3865,11 +4118,21 @@ fn time_rules(manifest: &mut Json, given: Option<&str>) -> Result<(), E> {
     if given.trim_start().starts_with('{') {
         let m: serde_json::Map<String, Json> = serde_json::from_str(given)?;
         if let Some(k) = m.keys().find(|k| !names.contains(k)) {
-            return Err(format!("time_aggregation names {k:?}, which is not a value column").into());
+            return Err(
+                format!("time_aggregation names {k:?}, which is not a value column").into(),
+            );
         }
     }
-    for f in manifest["value_fields"].as_array_mut().into_iter().flatten() {
-        let name = f.get("name").and_then(Json::as_str).unwrap_or("").to_string();
+    for f in manifest["value_fields"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+    {
+        let name = f
+            .get("name")
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_string();
         let measurement = f.get("semantics").and_then(Json::as_str) == Some("MEASUREMENT");
         let Some(rule) = map.get(&name) else { continue };
         if !measurement {
@@ -3879,7 +4142,10 @@ fn time_rules(manifest: &mut Json, given: Option<&str>) -> Result<(), E> {
             continue;
         }
         if !matches!(rule, "mean" | "min" | "max" | "sum") {
-            return Err(format!("time_aggregation of {name} must be mean, min, max or sum; received {rule:?}").into());
+            return Err(format!(
+                "time_aggregation of {name} must be mean, min, max or sum; received {rule:?}"
+            )
+            .into());
         }
         f["time_aggregation"] = json!(rule);
     }

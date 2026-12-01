@@ -94,7 +94,10 @@ unsafe extern "C" fn bind(info: duckdb_bind_info) {
         let id = duckdb_get_int64(v) as u64;
         duckdb_destroy_value(&mut v);
         let Some(rows) = registry().lock().unwrap().get(&id).cloned() else {
-            let msg = CString::new(format!("__geosquare_rows: no row set {id} (it belongs to a finished query)")).unwrap_or_default();
+            let msg = CString::new(format!(
+                "__geosquare_rows: no row set {id} (it belongs to a finished query)"
+            ))
+            .unwrap_or_default();
             duckdb_bind_set_error(info, msg.as_ptr());
             return;
         };
@@ -110,7 +113,11 @@ unsafe extern "C" fn bind(info: duckdb_bind_info) {
             duckdb_destroy_logical_type(&mut t);
         }
         duckdb_bind_set_cardinality(info, rows.rows() as u64, true);
-        duckdb_bind_set_bind_data(info, Box::into_raw(Box::new(Bind { rows })) as *mut c_void, Some(destroy::<Bind>));
+        duckdb_bind_set_bind_data(
+            info,
+            Box::into_raw(Box::new(Bind { rows })) as *mut c_void,
+            Some(destroy::<Bind>),
+        );
     }
 }
 
@@ -119,7 +126,9 @@ unsafe extern "C" fn init(info: duckdb_init_info) {
         duckdb_init_set_max_threads(info, 1);
         duckdb_init_set_init_data(
             info,
-            Box::into_raw(Box::new(Init { offset: Mutex::new(0) })) as *mut c_void,
+            Box::into_raw(Box::new(Init {
+                offset: Mutex::new(0),
+            })) as *mut c_void,
             Some(destroy::<Init>),
         );
     }
@@ -136,14 +145,27 @@ unsafe extern "C" fn function(info: duckdb_function_info, output: duckdb_data_ch
             let v = duckdb_data_chunk_get_vector(output, c as u64);
             match col {
                 Col::I64(x) => {
-                    std::ptr::copy_nonoverlapping(x[*off..].as_ptr(), duckdb_vector_get_data(v) as *mut i64, n);
+                    std::ptr::copy_nonoverlapping(
+                        x[*off..].as_ptr(),
+                        duckdb_vector_get_data(v) as *mut i64,
+                        n,
+                    );
                 }
                 Col::F64(x) => {
-                    std::ptr::copy_nonoverlapping(x[*off..].as_ptr(), duckdb_vector_get_data(v) as *mut f64, n);
+                    std::ptr::copy_nonoverlapping(
+                        x[*off..].as_ptr(),
+                        duckdb_vector_get_data(v) as *mut f64,
+                        n,
+                    );
                 }
                 Col::Str(x) => {
                     for (i, s) in x[*off..*off + n].iter().enumerate() {
-                        duckdb_vector_assign_string_element_len(v, i as u64, s.as_ptr() as *const _, s.len() as u64);
+                        duckdb_vector_assign_string_element_len(
+                            v,
+                            i as u64,
+                            s.as_ptr() as *const _,
+                            s.len() as u64,
+                        );
                     }
                 }
             }

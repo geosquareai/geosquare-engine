@@ -8,7 +8,9 @@ use serde_json::Value as Json;
 
 const WEIGHT_KINDS: [&str; 4] = ["luas", "bangunan", "populasi", "lainnya"];
 /// The eleven ASEAN domains of registry 2.0.0.
-const DOMAINS: [&str; 11] = ["BN", "ID", "KH", "LA", "MM", "MY", "PH", "SG", "TH", "TL", "VN"];
+const DOMAINS: [&str; 11] = [
+    "BN", "ID", "KH", "LA", "MM", "MY", "PH", "SG", "TH", "TL", "VN",
+];
 const REQUIRED: [&str; 8] = [
     "format_version",
     "spec_version",
@@ -23,10 +25,18 @@ const REQUIRED: [&str; 8] = [
 /// Check the manifest and return its level.
 fn check_manifest(lease: &sql::Lease, m: &Json) -> Result<i64, E> {
     let o = m.as_object().ok_or("manifest must be an object")?;
-    let mut missing: Vec<&str> = REQUIRED.iter().copied().filter(|k| !o.contains_key(*k)).collect();
+    let mut missing: Vec<&str> = REQUIRED
+        .iter()
+        .copied()
+        .filter(|k| !o.contains_key(*k))
+        .collect();
     missing.sort_unstable();
     if !missing.is_empty() {
-        return Err(format!("manifest is missing required field(s): {}", missing.join(", ")).into());
+        return Err(format!(
+            "manifest is missing required field(s): {}",
+            missing.join(", ")
+        )
+        .into());
     }
     if m["format_version"] != "1.0" {
         return Err("manifest format_version must be '1.0'".into());
@@ -34,14 +44,22 @@ fn check_manifest(lease: &sql::Lease, m: &Json) -> Result<i64, E> {
     if m["spec_version"] != "2.0" {
         return Err("manifest spec_version must be '2.0'".into());
     }
-    if !m["domain_code"].as_str().is_some_and(|d| DOMAINS.contains(&d)) {
+    if !m["domain_code"]
+        .as_str()
+        .is_some_and(|d| DOMAINS.contains(&d))
+    {
         return Err(format!("manifest domain_code must be one of {}", DOMAINS.join(", ")).into());
     }
     let level = match &m["level"] {
-        Json::Number(n) if n.is_i64() && (0..=14).contains(&n.as_i64().unwrap()) => n.as_i64().unwrap(),
+        Json::Number(n) if n.is_i64() && (0..=14).contains(&n.as_i64().unwrap()) => {
+            n.as_i64().unwrap()
+        }
         _ => return Err("manifest level must be an integer in [0, 14]".into()),
     };
-    if !m["weight_kind"].as_str().is_some_and(|w| WEIGHT_KINDS.contains(&w)) {
+    if !m["weight_kind"]
+        .as_str()
+        .is_some_and(|w| WEIGHT_KINDS.contains(&w))
+    {
         let mut k = WEIGHT_KINDS.to_vec();
         k.sort_unstable();
         return Err(format!("manifest weight_kind must be one of {}", k.join(", ")).into());
@@ -51,12 +69,23 @@ fn check_manifest(lease: &sql::Lease, m: &Json) -> Result<i64, E> {
             return Err(format!("manifest {f} must be a non-empty string").into());
         }
     }
-    let created = m["created_at"].as_str().filter(|s| !s.trim().is_empty()).ok_or("manifest created_at must be an ISO 8601 string")?;
+    let created = m["created_at"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("manifest created_at must be an ISO 8601 string")?;
     let ok = sql::query_text_on(
         lease,
-        &format!("SELECT TRY_CAST(replace({}, 'Z', '+00:00') AS TIMESTAMPTZ) IS NOT NULL", lit(created)),
+        &format!(
+            "SELECT TRY_CAST(replace({}, 'Z', '+00:00') AS TIMESTAMPTZ) IS NOT NULL",
+            lit(created)
+        ),
     )?;
-    if ok.first().and_then(|r| r.first()).and_then(|v| v.as_deref()) != Some("true") {
+    if ok
+        .first()
+        .and_then(|r| r.first())
+        .and_then(|v| v.as_deref())
+        != Some("true")
+    {
         return Err("manifest created_at must be an ISO 8601 string".into());
     }
     Ok(level)
@@ -67,7 +96,11 @@ fn check_manifest(lease: &sql::Lease, m: &Json) -> Result<i64, E> {
 fn gid_pattern(level: i64) -> String {
     let mut p = String::from("^");
     for i in 0..level as usize {
-        p.push_str(if geosquare_core::codec::SUBDIVISIONS[i] == 5 { "[23456789CEFGHJLMNPQRTVWXY]" } else { "[2345]" });
+        p.push_str(if geosquare_core::codec::SUBDIVISIONS[i] == 5 {
+            "[23456789CEFGHJLMNPQRTVWXY]"
+        } else {
+            "[2345]"
+        });
     }
     p.push('$');
     p
@@ -75,7 +108,11 @@ fn gid_pattern(level: i64) -> String {
 
 fn manifest_json(lease: &sql::Lease, text: &str) -> Result<Json, E> {
     let t = text.trim_start();
-    let raw = if t.starts_with('{') { text.to_string() } else { crate::dataset::read_text(lease, text)? };
+    let raw = if t.starts_with('{') {
+        text.to_string()
+    } else {
+        crate::dataset::read_text(lease, text)?
+    };
     serde_json::from_str(&raw).map_err(|e| format!("manifest is not JSON: {e}").into())
 }
 
@@ -86,13 +123,23 @@ fn manifest_json(lease: &sql::Lease, text: &str) -> Result<Json, E> {
 pub fn plan_validate(p: &Params) -> Result<Plan, E> {
     let query = p.pos_text(0, "query")?;
     let lease = sql::lease()?;
-    let m = manifest_json(&lease, &p.text("manifest").ok_or("validate_crosswalk needs manifest := '<JSON>' or a manifest file path")?)?;
+    let m = manifest_json(
+        &lease,
+        &p.text("manifest")
+            .ok_or("validate_crosswalk needs manifest := '<JSON>' or a manifest file path")?,
+    )?;
     let level = check_manifest(&lease, &m)?;
-    let cols: Vec<String> = sql::query_text_on(&lease, &format!("SELECT column_name FROM (DESCRIBE {query})"))?
+    let cols: Vec<String> = sql::query_text_on(
+        &lease,
+        &format!("SELECT column_name FROM (DESCRIBE {query})"),
+    )?
+    .into_iter()
+    .filter_map(|r| r.into_iter().next().flatten())
+    .collect();
+    let mut missing: Vec<&str> = ["bobot", "gid", "sumber_id"]
         .into_iter()
-        .filter_map(|r| r.into_iter().next().flatten())
+        .filter(|c| !cols.iter().any(|x| x == c))
         .collect();
-    let mut missing: Vec<&str> = ["bobot", "gid", "sumber_id"].into_iter().filter(|c| !cols.iter().any(|x| x == c)).collect();
     missing.sort_unstable();
     if !missing.is_empty() {
         return Err(format!("rows are missing required field(s): {}", missing.join(", ")).into());
@@ -116,17 +163,35 @@ pub fn plan_validate(p: &Params) -> Result<Plan, E> {
                count(*) FROM t"
         ),
     )?;
-    let v: Vec<Option<i64>> = r[0].iter().map(|x| x.as_deref().and_then(|s| s.parse().ok())).collect();
+    let v: Vec<Option<i64>> = r[0]
+        .iter()
+        .map(|x| x.as_deref().and_then(|s| s.parse().ok()))
+        .collect();
     // The reference checks row by row: report the earliest failing row, then its rule.
     let row_info = |n: i64| -> Result<(String, String), E> {
         let x = sql::query_text_on(
             &lease,
             &format!("SELECT CAST(sumber_id AS VARCHAR), CAST(gid AS VARCHAR) FROM (SELECT row_number() OVER () AS n, * FROM ({query})) WHERE n = {n}"),
         )?;
-        Ok((x[0][0].clone().unwrap_or_default(), x[0][1].clone().unwrap_or_default()))
+        Ok((
+            x[0][0].clone().unwrap_or_default(),
+            x[0][1].clone().unwrap_or_default(),
+        ))
     };
-    let rules = ["sumber_id", "gid", "bobot_type", "bobot_finite", "bobot_positive", "duplicate"];
-    if let Some((rule, n)) = rules.iter().zip(&v[..6]).filter_map(|(r, n)| n.map(|n| (*r, n))).min_by_key(|(_, n)| *n) {
+    let rules = [
+        "sumber_id",
+        "gid",
+        "bobot_type",
+        "bobot_finite",
+        "bobot_positive",
+        "duplicate",
+    ];
+    if let Some((rule, n)) = rules
+        .iter()
+        .zip(&v[..6])
+        .filter_map(|(r, n)| n.map(|n| (*r, n)))
+        .min_by_key(|(_, n)| *n)
+    {
         let (s, g) = row_info(n)?;
         return Err(match rule {
             "sumber_id" => format!("row {n} has an empty sumber_id"),
@@ -169,7 +234,10 @@ pub fn plan_validate(p: &Params) -> Result<Plan, E> {
         ),
     )?;
     if let Some(r) = sums.first() {
-        let total: f64 = r[1].as_deref().and_then(|t| t.parse().ok()).unwrap_or(f64::NAN);
+        let total: f64 = r[1]
+            .as_deref()
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(f64::NAN);
         return Err(format!(
             "weights for sumber_id {} sum to {}, expected 1 within 1e-9",
             py_repr(r[0].as_deref().unwrap_or_default()),
@@ -184,7 +252,11 @@ pub fn plan_validate(p: &Params) -> Result<Plan, E> {
 
 /// Python's repr of a str: single quotes unless the text has one and no double quote.
 fn py_repr(s: &str) -> String {
-    let q = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
+    let q = if s.contains('\'') && !s.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
     let body: String = s
         .chars()
         .flat_map(|c| match c {
@@ -205,10 +277,19 @@ fn g17(x: f64) -> String {
     let (m, e) = sci.split_once('e').unwrap();
     let e: i32 = e.parse().unwrap();
     let strip = |t: &str| -> String {
-        if t.contains('.') { t.trim_end_matches('0').trim_end_matches('.').to_string() } else { t.to_string() }
+        if t.contains('.') {
+            t.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            t.to_string()
+        }
     };
     if !(-5..17).contains(&e) {
-        format!("{}e{}{:02}", strip(m), if e < 0 { '-' } else { '+' }, e.abs())
+        format!(
+            "{}e{}{:02}",
+            strip(m),
+            if e < 0 { '-' } else { '+' },
+            e.abs()
+        )
     } else {
         strip(&format!("{:.*}", (16 - e).max(0) as usize, x))
     }
@@ -232,14 +313,21 @@ fn regexp_ok(g: &str) -> bool {
 /// area the cells cover (the polygon's area share), so each source sums to 1.
 pub fn plan_polygons(p: &Params) -> Result<Plan, E> {
     let query = p.pos_text(0, "query")?;
-    let code = p.text("domain_code").ok_or("polygon_crosswalk needs domain_code := 'ID'")?;
+    let code = p
+        .text("domain_code")
+        .ok_or("polygon_crosswalk needs domain_code := 'ID'")?;
     let d = crate::grid::domain_by_code(&code).map_err(|e| e.to_string())?;
-    let level = p.int("level").ok_or("polygon_crosswalk needs level := <0..14>")?;
+    let level = p
+        .int("level")
+        .ok_or("polygon_crosswalk needs level := <0..14>")?;
     if !(0..=14).contains(&level) {
         return Err("level must be 0 to 14".into());
     }
     let id = ident(&p.text("id_column").unwrap_or_else(|| "sumber_id".into()));
-    let geom = ident(&p.text("geometry_column").unwrap_or_else(|| "geometry".into()));
+    let geom = ident(
+        &p.text("geometry_column")
+            .unwrap_or_else(|| "geometry".into()),
+    );
     let crs = lit(&p.text("source_crs").unwrap_or_else(|| "EPSG:4326".into()));
     let lease = sql::lease()?;
     let bad = sql::query_text_on(

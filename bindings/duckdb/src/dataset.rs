@@ -283,7 +283,10 @@ fn partition_files(
     src: &Source,
     period: Option<&crate::timequery::PeriodRange>,
 ) -> Result<Vec<String>, E> {
-    let keep = |f: &String| match (period, f.rsplit('/').next().and_then(|n| n.strip_prefix("period="))) {
+    let keep = |f: &String| match (
+        period,
+        f.rsplit('/').next().and_then(|n| n.strip_prefix("period=")),
+    ) {
         (Some(r), Some(n)) => r.overlaps_chunk(n.strip_suffix(".parquet").unwrap_or(n)),
         _ => true,
     };
@@ -309,7 +312,12 @@ fn partition_files(
                     .into_iter()
                     .flatten()
                     .filter_map(Json::as_str)
-                    .map(move |c| join(&src.root, &format!("data/gid_prefix={prefix}/period={c}.parquet")))
+                    .map(move |c| {
+                        join(
+                            &src.root,
+                            &format!("data/gid_prefix={prefix}/period={c}.parquet"),
+                        )
+                    })
             })
             .filter(keep)
             .collect());
@@ -526,19 +534,29 @@ pub fn select_snapshot(lease: &Lease, src: &mut Source, p: &Params) -> Result<()
     if id.is_none() && as_of.is_none() && tag.is_none() {
         return Ok(());
     }
-    if [id.is_some(), as_of.is_some(), tag.is_some()].iter().filter(|x| **x).count() > 1 {
+    if [id.is_some(), as_of.is_some(), tag.is_some()]
+        .iter()
+        .filter(|x| **x)
+        .count()
+        > 1
+    {
         return Err("pass one of snapshot_id, as_of and snapshot_tag".into());
     }
     let Layout::Iceberg { metadata } = &src.layout else {
-        return Err("snapshot_id / as_of / snapshot_tag read older versions of Iceberg tables only".into());
+        return Err(
+            "snapshot_id / as_of / snapshot_tag read older versions of Iceberg tables only".into(),
+        );
     };
     let meta = metadata_json(lease, metadata)?;
     let id = match &tag {
         Some(t) => Some(
-            meta.pointer(&format!("/refs/{}", t.replace('~', "~0").replace('/', "~1")))
-                .and_then(|r| r.get("snapshot-id"))
-                .and_then(Json::as_i64)
-                .ok_or_else(|| format!("the table has no tag {t:?} (see cell_dataset_snapshots)"))?,
+            meta.pointer(&format!(
+                "/refs/{}",
+                t.replace('~', "~0").replace('/', "~1")
+            ))
+            .and_then(|r| r.get("snapshot-id"))
+            .and_then(Json::as_i64)
+            .ok_or_else(|| format!("the table has no tag {t:?} (see cell_dataset_snapshots)"))?,
         ),
         None => id,
     };
@@ -657,7 +675,10 @@ pub fn plan_read(p: &Params) -> Result<Plan, E> {
                     let files = partition_files(&lease, &src, Some(r))?;
                     if files.is_empty() {
                         // No chunk in the range: the columns of the dataset, no rows.
-                        format!("(SELECT * FROM {} LIMIT 0)", from_clause(&lease, &src, None)?)
+                        format!(
+                            "(SELECT * FROM {} LIMIT 0)",
+                            from_clause(&lease, &src, None)?
+                        )
                     } else {
                         from_clause(&lease, &src, Some(&files))?
                     }
@@ -695,7 +716,11 @@ pub fn plan_read(p: &Params) -> Result<Plan, E> {
                 extra: None,
                 present,
                 time,
-                info: if p.int("rollup_level").is_some() { dataset_info(&lease, &src).ok() } else { None },
+                info: if p.int("rollup_level").is_some() {
+                    dataset_info(&lease, &src).ok()
+                } else {
+                    None
+                },
             },
         )?,
         None if p.int("rollup_level").is_some() => {
@@ -898,7 +923,11 @@ fn add_rollup(plan: Plan, p: &Params, ctx: &QueryCtx) -> Result<Plan, E> {
             }
         }
     }
-    if ctx.time.as_ref().is_some_and(|t| t.vintage == Some(crate::timequery::Vintage::All)) {
+    if ctx
+        .time
+        .as_ref()
+        .is_some_and(|t| t.vintage == Some(crate::timequery::Vintage::All))
+    {
         return Err("rollup_level needs one vintage per cell and period: use vintage := 'latest' (default) or vintage_as_of, not vintage := 'all'".into());
     }
     let fields = ctx
@@ -966,7 +995,10 @@ fn add_rollup(plan: Plan, p: &Params, ctx: &QueryCtx) -> Result<Plan, E> {
     if ctx.present_or_flag("period_start") && ctx.present_or_flag("period_end") {
         period.push_str("min(r.period_start) AS period_start, max(r.period_end) AS period_end, ");
     }
-    if crate::timequery::VINTAGE_COLUMNS.iter().all(|c| ctx.present_or_flag(c)) {
+    if crate::timequery::VINTAGE_COLUMNS
+        .iter()
+        .all(|c| ctx.present_or_flag(c))
+    {
         aggs.push("max(r.vintage_date) AS vintage_date".into());
         aggs.push("max(r.ingested_at) AS ingested_at".into());
         aggs.push("bool_or(r.is_revision) AS is_revision".into());
@@ -995,28 +1027,52 @@ fn add_rollup(plan: Plan, p: &Params, ctx: &QueryCtx) -> Result<Plan, E> {
 /// "" without a boundary. The boundary is loaded and checked here, at bind time.
 pub fn boundary_args(p: &Params, d: &'static geosquare_core::domain::Domain) -> Result<String, E> {
     let Some(spec) = p.text("boundary") else {
-        for k in ["boundary_predicate", "boundary_min_coverage", "boundary_sha256"] {
+        for k in [
+            "boundary_predicate",
+            "boundary_min_coverage",
+            "boundary_sha256",
+        ] {
             if p.get(k).is_some() {
-                return Err(format!("{k} needs boundary := '<GeoJSON or WKT, or a file path>'").into());
+                return Err(
+                    format!("{k} needs boundary := '<GeoJSON or WKT, or a file path>'").into(),
+                );
             }
         }
         return Ok(String::new());
     };
-    let pred = p.text("boundary_predicate").unwrap_or_else(|| "CENTROID_COVERED".into());
+    let pred = p
+        .text("boundary_predicate")
+        .unwrap_or_else(|| "CENTROID_COVERED".into());
     let t = p.float("boundary_min_coverage");
     crate::boundary::Rule::parse(&pred, t).map_err(|e| e.to_string())?;
-    crate::boundary::load(d, &spec, p.text("boundary_sha256").as_deref(), crate::boundary::read_file)
-        .map_err(|e| e.to_string())?;
-    Ok(format!(", {}, {}{}", lit(&spec), lit(&pred), t.map_or(String::new(), |t| format!(", {t:?}"))))
+    crate::boundary::load(
+        d,
+        &spec,
+        p.text("boundary_sha256").as_deref(),
+        crate::boundary::read_file,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(format!(
+        ", {}, {}{}",
+        lit(&spec),
+        lit(&pred),
+        t.map_or(String::new(), |t| format!(", {t:?}"))
+    ))
 }
 
 /// Keep the cells the boundary rule accepts (`boundary := ...`, see boundary_args).
-fn boundary_filter(plan: Plan, p: &Params, d: &'static geosquare_core::domain::Domain) -> Result<Plan, E> {
+fn boundary_filter(
+    plan: Plan,
+    p: &Params,
+    d: &'static geosquare_core::domain::Domain,
+) -> Result<Plan, E> {
     let args = boundary_args(p, d)?;
     if args.is_empty() {
         return Ok(plan);
     }
-    if p.text("boundary_predicate").is_some_and(|x| x.eq_ignore_ascii_case("COVERS_POINT")) {
+    if p.text("boundary_predicate")
+        .is_some_and(|x| x.eq_ignore_ascii_case("COVERS_POINT"))
+    {
         return Err("COVERS_POINT is for points; filter cells with CENTROID_COVERED, INTERSECTS or MIN_COVERAGE".into());
     }
     let cond = format!("boundary_cell_matches({}, gid{args})", lit(d.code));
@@ -1045,7 +1101,10 @@ pub fn majority_finish(sql: &str, columns: &[String], order: &str) -> String {
             )
         })
         .collect();
-    format!("SELECT * REPLACE ({}) FROM ({sql}) AS g ORDER BY {order}", picks.join(", "))
+    format!(
+        "SELECT * REPLACE ({}) FROM ({sql}) AS g ORDER BY {order}",
+        picks.join(", ")
+    )
 }
 
 /// Value columns of a dataset (from its cell manifest).
@@ -1092,7 +1151,10 @@ fn dataset_alias(path: &str) -> String {
 /// Run `f` on every item, in parallel threads on this thread's pool (each `f` leases its own
 /// connection); results in input order. Used to open and plan several datasets at once: each
 /// costs a few sequential metadata round trips.
-fn par_plan<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> Result<R, E> + Sync) -> Result<Vec<R>, E> {
+fn par_plan<T: Send, R: Send>(
+    items: Vec<T>,
+    f: impl Fn(T) -> Result<R, E> + Sync,
+) -> Result<Vec<R>, E> {
     #[cfg(target_family = "wasm")]
     {
         return items.into_iter().map(f).collect();
@@ -1102,7 +1164,8 @@ fn par_plan<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> Result<R, E> + Syn
         if items.len() <= 1 {
             return items.into_iter().map(f).collect();
         }
-        let pool = sql::current_pool().ok_or("geosquare_v2: no internal connections for this database")?;
+        let pool =
+            sql::current_pool().ok_or("geosquare_v2: no internal connections for this database")?;
         let results: Vec<Result<R, String>> = std::thread::scope(|s| {
             let handles: Vec<_> = items
                 .into_iter()
@@ -1113,7 +1176,10 @@ fn par_plan<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> Result<R, E> + Syn
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| Err("planning thread panicked".into())))
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("planning thread panicked".into()))
+                })
                 .collect()
         });
         results.into_iter().map(|r| r.map_err(E::from)).collect()
@@ -1162,7 +1228,16 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
         .iter()
         .map(|o| crate::timequery::out_grain(p, o.src.manifest.as_ref()))
         .collect::<Result<_, _>>()?;
-    if let Some(g) = out.iter().flatten().find(|g| out.iter().flatten().all(|o| crate::timecube::asof_nests(g, o))).filter(|_| asof_join) {
+    if let Some(g) = out
+        .iter()
+        .flatten()
+        .find(|g| {
+            out.iter()
+                .flatten()
+                .all(|o| crate::timecube::asof_nests(g, o))
+        })
+        .filter(|_| asof_join)
+    {
         for (o, og) in opened.iter_mut().zip(&out) {
             o.asof = og.is_some_and(|x| x != *g);
         }
@@ -1170,7 +1245,11 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
     let code = opened[0].domain.code;
     for o in &opened {
         if o.domain.code != code {
-            return Err(format!("{} is in domain {}, the first dataset in {code}", o.path, o.domain.code).into());
+            return Err(format!(
+                "{} is in domain {}, the first dataset in {code}",
+                o.path, o.domain.code
+            )
+            .into());
         }
     }
     let finest = opened.iter().map(|o| o.level).max().unwrap_or(0);
@@ -1188,7 +1267,12 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
             .into());
         }
         if let std::collections::hash_map::Entry::Vacant(e) = keys_at.entry(l) {
-            e.insert(std::sync::Arc::new(build_keys(p, &input, opened[0].domain, l)?));
+            e.insert(std::sync::Arc::new(build_keys(
+                p,
+                &input,
+                opened[0].domain,
+                l,
+            )?));
         }
     }
     let jobs: Vec<(Opened, std::sync::Arc<Keys>)> = opened
@@ -1200,7 +1284,10 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
         .collect();
     let mut extras = sql::Extras::default();
     let mut parts = Vec::new();
-    for (path, (plan, ctx, x)) in paths.iter().zip(par_plan(jobs, |(o, k)| plan_part(p, o, &k, true))?) {
+    for (path, (plan, ctx, x)) in paths
+        .iter()
+        .zip(par_plan(jobs, |(o, k)| plan_part(p, o, &k, true))?)
+    {
         let plan = add_rollup(plan, p, &ctx)?;
         extras.extend(x);
         parts.push((path.clone(), plan, ctx));
@@ -1230,12 +1317,22 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
     // Time cubes: the finest period type joins on (cell, period); coarser cubes join ASOF.
     let grains: Vec<Option<crate::timecube::Grain>> = parts
         .iter()
-        .map(|(_, _, c)| c.time.as_ref().filter(|t| t.has_period()).and_then(|t| t.out_grain()))
+        .map(|(_, _, c)| {
+            c.time
+                .as_ref()
+                .filter(|t| t.has_period())
+                .and_then(|t| t.out_grain())
+        })
         .collect();
     let finest_grain = grains
         .iter()
         .flatten()
-        .find(|g| grains.iter().flatten().all(|o| crate::timecube::asof_nests(g, o)))
+        .find(|g| {
+            grains
+                .iter()
+                .flatten()
+                .all(|o| crate::timecube::asof_nests(g, o))
+        })
         .copied();
     if asof_join && grains.iter().flatten().count() > 0 && finest_grain.is_none() {
         return Err("the time cubes' period types do not nest in one another (e.g. 4-hour and 6-hour buckets): roll them up to a common type with time_rollup".into());
@@ -1245,7 +1342,10 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
     let by_start = asof_join && grains.iter().flatten().any(crate::timecube::is_extension);
     let timed: Vec<bool> = grains.iter().map(Option::is_some).collect();
     // Default (time_join := 'exact'): every cube joins on equal period labels, as before.
-    let coarse: Vec<bool> = grains.iter().map(|g| asof_join && g.is_some() && *g != finest_grain).collect();
+    let coarse: Vec<bool> = grains
+        .iter()
+        .map(|g| asof_join && g.is_some() && *g != finest_grain)
+        .collect();
     let base: Vec<usize> = (0..n).filter(|i| !coarse[*i]).collect();
     let coalesce = |items: Vec<String>| {
         if items.len() == 1 {
@@ -1255,7 +1355,11 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
         }
     };
     let base_col = |c: &str| coalesce(base.iter().map(|i| format!("t{i}.{c}")).collect());
-    let base_periods: Vec<String> = base.iter().filter(|i| timed[**i]).map(|i| format!("t{i}.period")).collect();
+    let base_periods: Vec<String> = base
+        .iter()
+        .filter(|i| timed[**i])
+        .map(|i| format!("t{i}.period"))
+        .collect();
     let any_timed = !base_periods.is_empty();
     let mut select = vec![
         format!("{} AS packed_id", base_col("packed_id")),
@@ -1267,11 +1371,19 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
         let bounded: Vec<usize> = base
             .iter()
             .copied()
-            .filter(|i| timed[*i] && parts[*i].2.present_or_flag(crate::timequery::BOUND_COLUMNS[0]))
+            .filter(|i| {
+                timed[*i]
+                    && parts[*i]
+                        .2
+                        .present_or_flag(crate::timequery::BOUND_COLUMNS[0])
+            })
             .collect();
         if !bounded.is_empty() {
             for c in crate::timequery::BOUND_COLUMNS {
-                select.push(format!("{} AS {c}", coalesce(bounded.iter().map(|i| format!("t{i}.{c}")).collect())));
+                select.push(format!(
+                    "{} AS {c}",
+                    coalesce(bounded.iter().map(|i| format!("t{i}.{c}")).collect())
+                ));
             }
         }
     }
@@ -1300,10 +1412,17 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
             let v = format!("t{i}.{}", sql::ident(c));
             let v = if fill { format!("coalesce({v}, 0)") } else { v };
             select.push(format!("{v} AS {}", sql::ident(&out)));
-            out_cols.push((out, is_additive(semantics_of(ctx.manifest.as_ref(), c).as_deref())));
+            out_cols.push((
+                out,
+                is_additive(semantics_of(ctx.manifest.as_ref(), c).as_deref()),
+            ));
         }
         for c in &knowledge[i] {
-            let out = if count[c.as_str()] > 1 { format!("{alias}__{c}") } else { c.clone() };
+            let out = if count[c.as_str()] > 1 {
+                format!("{alias}__{c}")
+            } else {
+                c.clone()
+            };
             select.push(format!("t{i}.{} AS {}", sql::ident(c), sql::ident(&out)));
         }
     }
@@ -1319,17 +1438,27 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
         let mut from = format!("({}) AS t{b0}", sqls[b0]);
         for (j, &i) in base.iter().enumerate().skip(1) {
             let on = coalesce(base[..j].iter().map(|k| format!("t{k}.{key}")).collect());
-            let prior: Vec<String> = base[..j].iter().filter(|k| timed[**k]).map(|k| format!("t{k}.period")).collect();
+            let prior: Vec<String> = base[..j]
+                .iter()
+                .filter(|k| timed[**k])
+                .map(|k| format!("t{k}.period"))
+                .collect();
             let on_period = if timed[i] && !prior.is_empty() {
                 format!(" AND t{i}.period = {}", coalesce(prior))
             } else {
                 String::new()
             };
-            from.push_str(&format!(" FULL JOIN ({}) AS t{i} ON t{i}.{key} = {on}{on_period}", sqls[i]));
+            from.push_str(&format!(
+                " FULL JOIN ({}) AS t{i} ON t{i}.{key} = {on}{on_period}",
+                sqls[i]
+            ));
         }
         for i in (0..n).filter(|i| coarse[*i]) {
             if by_start {
-                let (fine, own) = (finest_grain.map(|g| g.spec()).unwrap_or_default(), grains[i].map(|g| g.spec()).unwrap_or_default());
+                let (fine, own) = (
+                    finest_grain.map(|g| g.spec()).unwrap_or_default(),
+                    grains[i].map(|g| g.spec()).unwrap_or_default(),
+                );
                 from.push_str(&format!(
                     " ASOF LEFT JOIN (SELECT *, period_interval(period, {}).start AS gs_pstart FROM ({})) AS t{i} \
                      ON t{i}.{key} = {} AND period_interval({}, {}).start >= t{i}.gs_pstart",
@@ -1516,7 +1645,15 @@ pub fn plan_query(p: &Params) -> Result<Plan, E> {
         })
         .collect();
     let ordered = rolled || ctx.time.as_ref().is_some_and(|t| t.rollup.is_some());
-    let (plan, x) = finish(plan, &keys, &out_cols, false, ctx.has_period(), rolled, ordered)?;
+    let (plan, x) = finish(
+        plan,
+        &keys,
+        &out_cols,
+        false,
+        ctx.has_period(),
+        rolled,
+        ordered,
+    )?;
     extras.extend(x);
     sql::keep(extras);
     add_geometry(plan, p, Some(ctx.code))
@@ -1531,9 +1668,14 @@ fn result_level(p: &Params, input: &KeyInput, d: &Domain, default: u8) -> Result
     }
     if let KeyInput::Cells(list) = input {
         if let Some(&v) = list.first() {
-            let (dom, c) = packing::unpack(v).map_err(|e| format!("cells: {v} is not a packed id: {e}"))?;
+            let (dom, c) =
+                packing::unpack(v).map_err(|e| format!("cells: {v} is not a packed id: {e}"))?;
             if dom != d.id {
-                return Err(format!("cells: {v} is in domain id {dom}; the dataset is in {} (id {})", d.code, d.id).into());
+                return Err(format!(
+                    "cells: {v} is in domain id {dom}; the dataset is in {} (id {})",
+                    d.code, d.id
+                )
+                .into());
             }
             return Ok(c.level);
         }
@@ -1568,7 +1710,11 @@ impl KeyInput {
             Some(Param::List(items)) => Some(
                 items
                     .iter()
-                    .map(|i| i.text().map(str::to_string).ok_or_else(|| E::from("v1_gids must not hold NULL")))
+                    .map(|i| {
+                        i.text()
+                            .map(str::to_string)
+                            .ok_or_else(|| E::from("v1_gids must not hold NULL"))
+                    })
                     .collect::<Result<Vec<String>, E>>()?,
             ),
             Some(_) => return Err("v1_gids must be a list of v1 gids (VARCHAR[])".into()),
@@ -1672,7 +1818,9 @@ fn build_keys(p: &Params, input: &KeyInput, d: &'static Domain, level: u8) -> Re
                 geom::Geometry::Polygons(polys) => {
                     let opts = polyfill::PolyfillOptions {
                         source_crs: crs.clone(),
-                        coverage_mode: p.text("coverage_mode").unwrap_or_else(|| "GRID_PLANAR".into()),
+                        coverage_mode: p
+                            .text("coverage_mode")
+                            .unwrap_or_else(|| "GRID_PLANAR".into()),
                         min_coverage: min_cov,
                         max_candidate_limit: limit,
                         allow_candidate_crs: allow_candidate,
@@ -1696,7 +1844,9 @@ fn build_keys(p: &Params, input: &KeyInput, d: &'static Domain, level: u8) -> Re
                 }
                 geom::Geometry::Points(points) => {
                     let mut counts = Vec::new();
-                    for (c, n) in crate::lines::points_to_cells(d, &points, level, &crs, allow_candidate)? {
+                    for (c, n) in
+                        crate::lines::points_to_cells(d, &points, level, &crs, allow_candidate)?
+                    {
                         if push(&mut keys, c, packing::pack(d.id, c)?)? {
                             counts.push(n);
                         }
@@ -1707,9 +1857,14 @@ fn build_keys(p: &Params, input: &KeyInput, d: &'static Domain, level: u8) -> Re
         }
         KeyInput::Cells(list) => {
             for &v in list {
-                let (dom, c) = packing::unpack(v).map_err(|e| format!("cells: {v} is not a packed id: {e}"))?;
+                let (dom, c) = packing::unpack(v)
+                    .map_err(|e| format!("cells: {v} is not a packed id: {e}"))?;
                 if dom != d.id {
-                    return Err(format!("cells: {v} is in domain id {dom}; the dataset is in {} (id {})", d.code, d.id).into());
+                    return Err(format!(
+                        "cells: {v} is in domain id {dom}; the dataset is in {} (id {})",
+                        d.code, d.id
+                    )
+                    .into());
                 }
                 if c.level != level {
                     return Err(format!(
@@ -1732,14 +1887,21 @@ fn build_keys(p: &Params, input: &KeyInput, d: &'static Domain, level: u8) -> Re
                 )
                 .into());
             }
-            let mut map = V1Map { gids: Vec::new(), packed: Vec::new(), cell_gids: Vec::new(), split: Vec::new() };
+            let mut map = V1Map {
+                gids: Vec::new(),
+                packed: Vec::new(),
+                cell_gids: Vec::new(),
+                split: Vec::new(),
+            };
             let mut seen_v1 = std::collections::HashSet::new();
             for g in list {
                 if !seen_v1.insert(g.as_str()) {
                     continue;
                 }
-                let (lon, lat) = crate::v1::center(g).map_err(|e| format!("v1_gids: {g:?}: {e}"))?;
-                let c = geosquare_core::geo::point_to_cell(d, lon, lat, level).map_err(|e| format!("v1_gids: {g:?}: {e}"))?;
+                let (lon, lat) =
+                    crate::v1::center(g).map_err(|e| format!("v1_gids: {g:?}: {e}"))?;
+                let c = geosquare_core::geo::point_to_cell(d, lon, lat, level)
+                    .map_err(|e| format!("v1_gids: {g:?}: {e}"))?;
                 let packed = packing::pack(d.id, c)?;
                 push(&mut keys, c, packed)?;
                 map.gids.push(g.clone());
@@ -1772,7 +1934,13 @@ fn open_dataset(p: &Params, path: &str) -> Result<Opened, E> {
     let mut src = open(&lease, path)?;
     select_snapshot(&lease, &mut src, p)?;
     let (domain, level) = identity(&src, p)?;
-    Ok(Opened { path: path.to_string(), src, domain, level, asof: false })
+    Ok(Opened {
+        path: path.to_string(),
+        src,
+        domain,
+        level,
+        asof: false,
+    })
 }
 
 /// Number of level-`fine` cells under one level-`coarse` cell.
@@ -1784,12 +1952,19 @@ fn descendants(coarse: u8, fine: u8) -> Result<f64, E> {
 /// `downscale_rule` for a value column read at a finer level than its dataset: `split` divides
 /// the value by the number of descendants (default for COUNT and TOTAL), `copy` repeats it
 /// (default for every other semantics).
-fn downscale_split(rules: &crate::metadata::PerColumn, name: &str, semantics: Option<&str>) -> Result<bool, E> {
+fn downscale_split(
+    rules: &crate::metadata::PerColumn,
+    name: &str,
+    semantics: Option<&str>,
+) -> Result<bool, E> {
     match rules.get(name).map(str::to_ascii_lowercase).as_deref() {
         None => Ok(is_additive(semantics)),
         Some("split") => Ok(true),
         Some("copy") => Ok(false),
-        Some(other) => Err(format!("downscale_rule of {name} must be 'copy' or 'split'; received {other:?}").into()),
+        Some(other) => Err(format!(
+            "downscale_rule of {name} must be 'copy' or 'split'; received {other:?}"
+        )
+        .into()),
     }
 }
 
@@ -1845,7 +2020,11 @@ fn range_filter(col: &str, ranges: &[(i64, i64)]) -> String {
             "({})",
             ranges
                 .iter()
-                .map(|(a, b)| if a == b { format!("{col} = {a}") } else { format!("{col} BETWEEN {a} AND {b}") })
+                .map(|(a, b)| if a == b {
+                    format!("{col} = {a}")
+                } else {
+                    format!("{col} BETWEEN {a} AND {b}")
+                })
                 .collect::<Vec<_>>()
                 .join(" OR ")
         ),
@@ -1857,11 +2036,26 @@ fn range_filter(col: &str, ranges: &[(i64, i64)]) -> String {
 /// from the cells (Iceberg: partition values from the cached manifests; partitioned: the
 /// gid_prefix folders), and Iceberg files up to `GEOSQUARE_V2_WHOLE_FILE_BYTES` are fetched whole
 /// before the query runs (returned in the extras, with the row set the SQL joins).
-fn plan_part(p: &Params, o: Opened, keys: &Keys, multi: bool) -> Result<(Plan, QueryCtx, sql::Extras), E> {
+fn plan_part(
+    p: &Params,
+    o: Opened,
+    keys: &Keys,
+    multi: bool,
+) -> Result<(Plan, QueryCtx, sql::Extras), E> {
     use crate::rows::{Col, RowSet};
-    let Opened { path, src, domain: d, level, asof } = o;
+    let Opened {
+        path,
+        src,
+        domain: d,
+        level,
+        asof,
+    } = o;
     if d.id != keys.domain.id {
-        return Err(format!("{path} is in domain {}, the query cells in {}", d.code, keys.domain.code).into());
+        return Err(format!(
+            "{path} is in domain {}, the query cells in {}",
+            d.code, keys.domain.code
+        )
+        .into());
     }
     let r = keys.level;
     if level > r {
@@ -1889,7 +2083,10 @@ fn plan_part(p: &Params, o: Opened, keys: &Keys, multi: bool) -> Result<(Plan, Q
         keys.cells.clone()
     };
     let anc: Vec<i64> = if down {
-        anc_cells.iter().map(|c| packing::pack(d.id, *c)).collect::<Result<_, _>>()?
+        anc_cells
+            .iter()
+            .map(|c| packing::pack(d.id, *c))
+            .collect::<Result<_, _>>()?
     } else {
         keys.packed.clone()
     };
@@ -1905,10 +2102,21 @@ fn plan_part(p: &Params, o: Opened, keys: &Keys, multi: bool) -> Result<(Plan, Q
         row_cols.push(("gs_anc".into(), Col::I64(anc.clone())));
         row_cols.push((
             "gs_anc_gid".into(),
-            Col::Str(anc_cells.iter().map(|c| codec::encode(*c)).collect::<Result<_, _>>()?),
+            Col::Str(
+                anc_cells
+                    .iter()
+                    .map(|c| codec::encode(*c))
+                    .collect::<Result<_, _>>()?,
+            ),
         ));
-        row_cols.push(("x_idx".into(), Col::I64(keys.cells.iter().map(|c| c.x_idx as i64).collect())));
-        row_cols.push(("y_idx".into(), Col::I64(keys.cells.iter().map(|c| c.y_idx as i64).collect())));
+        row_cols.push((
+            "x_idx".into(),
+            Col::I64(keys.cells.iter().map(|c| c.x_idx as i64).collect()),
+        ));
+        row_cols.push((
+            "y_idx".into(),
+            Col::I64(keys.cells.iter().map(|c| c.y_idx as i64).collect()),
+        ));
     }
     if let Some(e) = &keys.extra {
         row_cols.push((e.name().to_string(), e.col()));
@@ -1916,9 +2124,17 @@ fn plan_part(p: &Params, o: Opened, keys: &Keys, multi: bool) -> Result<(Plan, Q
     let (rid, guard) = crate::rows::register(RowSet { columns: row_cols });
     extras.guards.push(guard);
     let k_sql = crate::rows::sql(rid);
-    let (join_pk, join_gid) = if down { ("gs_anc", "gs_anc_gid") } else { ("packed_id", "gid") };
+    let (join_pk, join_gid) = if down {
+        ("gs_anc", "gs_anc_gid")
+    } else {
+        ("packed_id", "gid")
+    };
     let extra = keys.extra.as_ref().map(|e| (e.name(), e.sql_type()));
-    let info = if p.int("rollup_level").is_some() { dataset_info(&lease, &src).ok() } else { None };
+    let info = if p.int("rollup_level").is_some() {
+        dataset_info(&lease, &src).ok()
+    } else {
+        None
+    };
     let mut ctx = QueryCtx {
         code: d.code,
         level: r,
@@ -1936,8 +2152,14 @@ fn plan_part(p: &Params, o: Opened, keys: &Keys, multi: bool) -> Result<(Plan, Q
     // The expression of dataset column `c` (DuckDB type `ty` when known) for a key's row.
     let value_expr = |c: &str, ty: Option<&str>| -> Result<(String, Option<String>), E> {
         let col = format!("d.{}", sql::ident(c));
-        if down && is_value(c) && downscale_split(&rules, c, semantics_of(manifest.as_ref(), c).as_deref())? {
-            return Ok((format!("CAST(CAST({col} AS DOUBLE) / {n_desc:?} AS DOUBLE)"), Some("DOUBLE".into())));
+        if down
+            && is_value(c)
+            && downscale_split(&rules, c, semantics_of(manifest.as_ref(), c).as_deref())?
+        {
+            return Ok((
+                format!("CAST(CAST({col} AS DOUBLE) / {n_desc:?} AS DOUBLE)"),
+                Some("DOUBLE".into()),
+            ));
         }
         Ok(match ty {
             Some(t) => (format!("CAST({col} AS {t})"), Some(t.to_string())),
@@ -1959,7 +2181,9 @@ fn plan_part(p: &Params, o: Opened, keys: &Keys, multi: bool) -> Result<(Plan, Q
             if let Some(sel) = t.files_for(&lease, &sorted, range.as_ref())? {
                 let limit = sql::whole_file_limit();
                 if limit > 0 {
-                    extras.prefetch.extend(sel.iter().map(|f| (f.path.clone(), f.size)));
+                    extras
+                        .prefetch
+                        .extend(sel.iter().map(|f| (f.path.clone(), f.size)));
                 }
                 ctx.present = Some(t.columns.iter().map(|(n, _)| n.clone()).collect());
                 // Every column is cast to the type the probe declares: the proxy copies values
@@ -2008,7 +2232,11 @@ fn plan_part(p: &Params, o: Opened, keys: &Keys, multi: bool) -> Result<(Plan, Q
             let all = partition_files(&lease, &src, range.as_ref())?;
             Some(
                 all.into_iter()
-                    .filter(|f| prefixes.iter().any(|p| f.contains(&format!("/gid_prefix={p}/"))))
+                    .filter(|f| {
+                        prefixes
+                            .iter()
+                            .any(|p| f.contains(&format!("/gid_prefix={p}/")))
+                    })
                     .collect::<Vec<_>>(),
             )
         }
@@ -2054,13 +2282,20 @@ fn plan_part(p: &Params, o: Opened, keys: &Keys, multi: bool) -> Result<(Plan, Q
     if let Some((e, _)) = extra {
         select.push(format!("k.{e}"));
     }
-    let sql = format!("SELECT {} FROM {from} AS d JOIN {k_sql} AS k ON {on}", select.join(", "));
+    let sql = format!(
+        "SELECT {} FROM {from} AS d JOIN {k_sql} AS k ON {on}",
+        select.join(", ")
+    );
     Ok((part_filters(Plan::Query(sql), p, &ctx)?, ctx, extras))
 }
 
 /// Boundary filter, period range and roll-up in time of one dataset's rows.
 fn part_filters(plan: Plan, p: &Params, ctx: &QueryCtx) -> Result<Plan, E> {
-    let plan = boundary_filter(plan, p, crate::grid::domain_by_code(ctx.code).map_err(|e| e.to_string())?)?;
+    let plan = boundary_filter(
+        plan,
+        p,
+        crate::grid::domain_by_code(ctx.code).map_err(|e| e.to_string())?,
+    )?;
     Ok(match &ctx.time {
         Some(t) => crate::timequery::rollup(
             crate::timequery::filter(plan, t),
@@ -2118,10 +2353,17 @@ fn finish(
         });
         extras.guards.push(guard);
         let map = crate::rows::sql(rid);
-        let mut replace = vec!["m.packed_id AS packed_id".to_string(), "m.gid AS gid".to_string()];
+        let mut replace = vec![
+            "m.packed_id AS packed_id".to_string(),
+            "m.gid AS gid".to_string(),
+        ];
         for (c, additive) in out_cols {
             let col = format!("r.{}", sql::ident(c));
-            let v = if *additive { format!("CAST({col} / m.v1_split AS DOUBLE)") } else { col };
+            let v = if *additive {
+                format!("CAST({col} / m.v1_split AS DOUBLE)")
+            } else {
+                col
+            };
             let v = if fill { format!("coalesce({v}, 0)") } else { v };
             if *additive || fill {
                 replace.push(format!("{v} AS {}", sql::ident(c)));
@@ -2147,7 +2389,10 @@ fn finish(
         let (rid, guard) = crate::rows::register(RowSet {
             columns: vec![
                 ("packed_id".into(), Col::I64(keys.packed.clone())),
-                ("gs_ord".into(), Col::I64((0..keys.packed.len() as i64).collect())),
+                (
+                    "gs_ord".into(),
+                    Col::I64((0..keys.packed.len() as i64).collect()),
+                ),
             ],
         });
         extras.guards.push(guard);
@@ -2239,7 +2484,11 @@ pub fn properties_of(lease: &Lease, src: &Source, info: &Json) -> Result<Json, E
                 .collect();
             Json::Object(map)
         }
-        _ => info.get("properties").filter(|v| v.is_object()).cloned().unwrap_or_else(|| serde_json::json!({})),
+        _ => info
+            .get("properties")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({})),
     })
 }
 
@@ -2251,7 +2500,13 @@ pub fn plan_info(p: &Params) -> Result<Plan, E> {
     let props = properties_of(&lease, &src, &info)?;
     let flag = |k: &str| match m.get(k).and_then(Json::as_bool) {
         Some(true) => "true",
-        _ if crate::timequery::grain_of(Some(&m)).ok().flatten().is_some() => "false",
+        _ if crate::timequery::grain_of(Some(&m))
+            .ok()
+            .flatten()
+            .is_some() =>
+        {
+            "false"
+        }
         _ => "NULL::BOOLEAN",
     };
     let layout = match src.layout {
@@ -2418,8 +2673,14 @@ mod tests {
         let ids = [1, 2, 3, 100, 101, 1000, 1001, 1002, 5000];
         assert_eq!(key_ranges(&ids, 1), vec![(1, 5000)]);
         assert_eq!(key_ranges(&ids, 2), vec![(1, 1002), (5000, 5000)]);
-        assert_eq!(key_ranges(&ids, 3), vec![(1, 101), (1000, 1002), (5000, 5000)]);
-        assert_eq!(key_ranges(&ids, 64), vec![(1, 3), (100, 101), (1000, 1002), (5000, 5000)]);
+        assert_eq!(
+            key_ranges(&ids, 3),
+            vec![(1, 101), (1000, 1002), (5000, 5000)]
+        );
+        assert_eq!(
+            key_ranges(&ids, 64),
+            vec![(1, 3), (100, 101), (1000, 1002), (5000, 5000)]
+        );
         assert_eq!(key_ranges(&[7], 32), vec![(7, 7)]);
         assert!(key_ranges(&[], 32).is_empty());
         assert_eq!(key_ranges(&[4, 5, 6], 32), vec![(4, 6)]);

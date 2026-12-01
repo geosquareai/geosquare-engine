@@ -15,7 +15,9 @@ fn cell(gid: &str) -> Result<Cell, E> {
 }
 
 fn parent_gid(c: Cell) -> Result<Option<String>, E> {
-    topology::parent(c).map(|p| codec::encode(p).map_err(E::from)).transpose()
+    topology::parent(c)
+        .map(|p| codec::encode(p).map_err(E::from))
+        .transpose()
 }
 
 fn child_count(level: u8) -> usize {
@@ -71,7 +73,9 @@ pub fn check(rows: &[(String, Option<i64>)]) -> Result<Option<String>, E> {
         };
         if let Some(l) = level {
             if *l != decoded {
-                return Ok(Some(format!("level {l} does not match GID {g:?} at level {decoded}")));
+                return Ok(Some(format!(
+                    "level {l} does not match GID {g:?} at level {decoded}"
+                )));
             }
         }
         if !seen.insert(g.as_str()) {
@@ -102,7 +106,11 @@ pub fn expand<'a>(gids: impl IntoIterator<Item = &'a str>, level: u8) -> Result<
     for g in gids {
         let c = cell(g)?;
         if level < c.level {
-            return Err(format!("target level {level} is below row level {} for GID {g:?}", c.level).into());
+            return Err(format!(
+                "target level {level} is below row level {} for GID {g:?}",
+                c.level
+            )
+            .into());
         }
         let mut frontier = vec![c];
         for _ in c.level..level {
@@ -136,12 +144,23 @@ mod tests {
     fn rules() {
         assert_eq!(canonicalize(["22", "23", "24", "25"]).unwrap(), ["2"]);
         assert_eq!(canonicalize(["2", "22"]).unwrap(), ["2"]);
-        let roots: Vec<String> = "23456789CEFGHJLMNPQRTVWXY".chars().map(String::from).collect();
-        assert_eq!(canonicalize(roots.iter().map(String::as_str)).unwrap(), [""]);
-        assert_eq!(expand(["2", "32"], 2).unwrap(), ["22", "23", "24", "25", "32"]);
+        let roots: Vec<String> = "23456789CEFGHJLMNPQRTVWXY"
+            .chars()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            canonicalize(roots.iter().map(String::as_str)).unwrap(),
+            [""]
+        );
+        assert_eq!(
+            expand(["2", "32"], 2).unwrap(),
+            ["22", "23", "24", "25", "32"]
+        );
         assert!(expand(["2"], 0).is_err());
         assert!(contains(["2"], "25").unwrap() && !contains(["2"], "32").unwrap());
-        assert!(check(&[("2".into(), Some(1)), ("22".into(), Some(2))]).unwrap().is_some());
+        assert!(check(&[("2".into(), Some(1)), ("22".into(), Some(2))])
+            .unwrap()
+            .is_some());
         assert!(check(&[("".into(), Some(0))]).unwrap().is_none());
     }
 }

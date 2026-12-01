@@ -38,7 +38,11 @@ fn strings(chunk: &DataChunkHandle, col: usize, n: usize) -> Vec<Option<String>>
 }
 
 /// VARCHAR[] input: one list of strings per row (None for a NULL list). NULL items are an error.
-fn string_lists(chunk: &DataChunkHandle, col: usize, n: usize) -> Result<Vec<Option<Vec<String>>>, Box<dyn Error>> {
+fn string_lists(
+    chunk: &DataChunkHandle,
+    col: usize,
+    n: usize,
+) -> Result<Vec<Option<Vec<String>>>, Box<dyn Error>> {
     let lv = chunk.list_vector(col);
     let total = lv.len();
     let child = lv.child(total);
@@ -1379,7 +1383,10 @@ impl VScalar for CompactCanonicalize {
         let mut rows = Vec::with_capacity(n);
         for l in string_lists(input, 0, n)? {
             rows.push(match l {
-                Some(l) => Some(crate::compact::canonicalize(l.iter().map(String::as_str)).map_err(compact_err)?),
+                Some(l) => Some(
+                    crate::compact::canonicalize(l.iter().map(String::as_str))
+                        .map_err(compact_err)?,
+                ),
                 None => None,
             });
         }
@@ -1406,7 +1413,10 @@ impl VScalar for CompactExpand {
             rows.push(match (&lists[i], level[i]) {
                 (Some(l), Some(t)) => {
                     let t = u8::try_from(t).map_err(|_| "level must be 0 to 14")?;
-                    Some(crate::compact::expand(l.iter().map(String::as_str), t).map_err(compact_err)?)
+                    Some(
+                        crate::compact::expand(l.iter().map(String::as_str), t)
+                            .map_err(compact_err)?,
+                    )
                 }
                 _ => None,
             });
@@ -1432,7 +1442,10 @@ impl VScalar for CompactContains {
         let mut rows = Vec::with_capacity(n);
         for i in 0..n {
             rows.push(match (&lists[i], &g[i]) {
-                (Some(l), Some(g)) => Some(crate::compact::contains(l.iter().map(String::as_str), g).map_err(compact_err)?),
+                (Some(l), Some(g)) => Some(
+                    crate::compact::contains(l.iter().map(String::as_str), g)
+                        .map_err(compact_err)?,
+                ),
                 _ => None,
             });
         }
@@ -1458,7 +1471,8 @@ impl VScalar for CompactCheck {
         for l in string_lists(input, 0, n)? {
             msg.push(match l {
                 Some(l) => {
-                    let rows: Vec<(String, Option<i64>)> = l.into_iter().map(|g| (g, None)).collect();
+                    let rows: Vec<(String, Option<i64>)> =
+                        l.into_iter().map(|g| (g, None)).collect();
                     crate::compact::check(&rows).map_err(compact_err)?
                 }
                 None => None,
@@ -1508,7 +1522,11 @@ pub fn feature_cells(
             let b = boundary.unwrap().0;
             let mut kept = Vec::new();
             for pt in p {
-                let covered = if crs.eq_ignore_ascii_case("grid") { b.covers(pt) } else { b.covers_lonlat(pt.0, pt.1).map_err(|e| e.to_string())? };
+                let covered = if crs.eq_ignore_ascii_case("grid") {
+                    b.covers(pt)
+                } else {
+                    b.covers_lonlat(pt.0, pt.1).map_err(|e| e.to_string())?
+                };
                 if covered {
                     kept.push(pt);
                 }
@@ -1525,7 +1543,8 @@ pub fn feature_cells(
                 max_candidate_limit: i64::MAX,
                 ..Default::default()
             };
-            let mut cells = crate::polyfill::polyfill(d, p, level, &opts).map_err(|e| e.to_string())?;
+            let mut cells =
+                crate::polyfill::polyfill(d, p, level, &opts).map_err(|e| e.to_string())?;
             if boundary.is_some() {
                 let mut kept = Vec::with_capacity(cells.len());
                 for x in cells {
@@ -1543,7 +1562,9 @@ pub fn feature_cells(
         }
         geom::Geometry::Lines(l) => {
             let mut out = Vec::new();
-            for (c, r) in crate::lines::line_to_cells(d, &l, level, crs, i64::MAX).map_err(|e| e.to_string())? {
+            for (c, r) in crate::lines::line_to_cells(d, &l, level, crs, i64::MAX)
+                .map_err(|e| e.to_string())?
+            {
                 if keep(c)? {
                     out.push((c, r, 1, None));
                 }
@@ -1569,18 +1590,31 @@ impl VScalar for GeometryToCells {
     type State = ();
     fn invoke(_: &(), input: &mut DataChunkHandle, out: &mut dyn WritableVector) -> R {
         let n = input.len();
-        let (code, wkt, level) = (strings(input, 0, n), strings(input, 1, n), prims::<i32>(input, 2, n));
-        let crs = if input.num_columns() > 3 { strings(input, 3, n) } else { vec![None; n] };
+        let (code, wkt, level) = (
+            strings(input, 0, n),
+            strings(input, 1, n),
+            prims::<i32>(input, 2, n),
+        );
+        let crs = if input.num_columns() > 3 {
+            strings(input, 3, n)
+        } else {
+            vec![None; n]
+        };
         let (bspec, bpred, bmin) = if input.num_columns() > 4 {
             (
                 strings(input, 4, n),
                 strings(input, 5, n),
-                if input.num_columns() > 6 { prims::<f64>(input, 6, n) } else { vec![None; n] },
+                if input.num_columns() > 6 {
+                    prims::<f64>(input, 6, n)
+                } else {
+                    vec![None; n]
+                },
             )
         } else {
             (vec![None; n], vec![None; n], vec![None; n])
         };
-        let mut rows: Vec<Option<Vec<(String, i64, f64, i64, Option<f64>)>>> = Vec::with_capacity(n);
+        let mut rows: Vec<Option<Vec<(String, i64, f64, i64, Option<f64>)>>> =
+            Vec::with_capacity(n);
         for i in 0..n {
             rows.push(match (&code[i], &wkt[i], level[i]) {
                 (Some(c), Some(w), Some(l)) => {
@@ -1590,13 +1624,23 @@ impl VScalar for GeometryToCells {
                     let mut v = Vec::new();
                     let b = match (&bspec[i], &bpred[i]) {
                         (Some(spec), Some(pred)) => Some((
-                            crate::boundary::load(d, spec, None, crate::boundary::read_file).map_err(|e| e.to_string())?,
-                            crate::boundary::Rule::parse(pred, bmin[i]).map_err(|e| e.to_string())?,
+                            crate::boundary::load(d, spec, None, crate::boundary::read_file)
+                                .map_err(|e| e.to_string())?,
+                            crate::boundary::Rule::parse(pred, bmin[i])
+                                .map_err(|e| e.to_string())?,
                         )),
                         _ => None,
                     };
-                    for (cell, share, rec, cov) in feature_cells(d, w, l, &crs, b.as_ref().map(|(b, r)| (b.as_ref(), *r)))? {
-                        v.push((codec::encode(cell)?, packing::pack(d.id, cell)?, share, rec, cov));
+                    for (cell, share, rec, cov) in
+                        feature_cells(d, w, l, &crs, b.as_ref().map(|(b, r)| (b.as_ref(), *r)))?
+                    {
+                        v.push((
+                            codec::encode(cell)?,
+                            packing::pack(d.id, cell)?,
+                            share,
+                            rec,
+                            cov,
+                        ));
                     }
                     Some(v)
                 }
@@ -1606,8 +1650,13 @@ impl VScalar for GeometryToCells {
         let mut lv = out.list_vector();
         let total: usize = rows.iter().map(|r| r.as_ref().map_or(0, Vec::len)).sum();
         let sv = lv.struct_child(total);
-        let (g, mut p, mut s, mut r, mut c) =
-            (sv.child(0, total), sv.child(1, total), sv.child(2, total), sv.child(3, total), sv.child(4, total));
+        let (g, mut p, mut s, mut r, mut c) = (
+            sv.child(0, total),
+            sv.child(1, total),
+            sv.child(2, total),
+            sv.child(3, total),
+            sv.child(4, total),
+        );
         let mut off = 0;
         for (i, row) in rows.iter().enumerate() {
             match row {
@@ -1649,16 +1698,31 @@ impl VScalar for GeometryToCells {
             sig(&[Varchar, Varchar, Integer], ret()),
             sig(&[Varchar, Varchar, Integer, Varchar], ret()),
             // + boundary, boundary_predicate [, min_coverage]
-            sig(&[Varchar, Varchar, Integer, Varchar, Varchar, Varchar], ret()),
-            sig(&[Varchar, Varchar, Integer, Varchar, Varchar, Varchar, Double], ret()),
+            sig(
+                &[Varchar, Varchar, Integer, Varchar, Varchar, Varchar],
+                ret(),
+            ),
+            sig(
+                &[Varchar, Varchar, Integer, Varchar, Varchar, Varchar, Double],
+                ret(),
+            ),
         ]
     }
 }
 
 // ---------- operational boundary (crate::boundary) ----------
 
-fn bnd(code: &str, spec: &str) -> Result<std::sync::Arc<crate::boundary::Boundary>, Box<dyn Error>> {
-    crate::boundary::load(domain_by_code(code)?, spec, None, crate::boundary::read_file).map_err(|e| e.to_string().into())
+fn bnd(
+    code: &str,
+    spec: &str,
+) -> Result<std::sync::Arc<crate::boundary::Boundary>, Box<dyn Error>> {
+    crate::boundary::load(
+        domain_by_code(code)?,
+        spec,
+        None,
+        crate::boundary::read_file,
+    )
+    .map_err(|e| e.to_string().into())
 }
 
 /// boundary_covers_point(domain_code, lon, lat, boundary) -> BOOLEAN (COVERS_POINT; on the
@@ -1668,11 +1732,18 @@ impl VScalar for BoundaryCoversPoint {
     type State = ();
     fn invoke(_: &(), input: &mut DataChunkHandle, out: &mut dyn WritableVector) -> R {
         let n = input.len();
-        let (code, lon, lat, spec) = (strings(input, 0, n), prims::<f64>(input, 1, n), prims::<f64>(input, 2, n), strings(input, 3, n));
+        let (code, lon, lat, spec) = (
+            strings(input, 0, n),
+            prims::<f64>(input, 1, n),
+            prims::<f64>(input, 2, n),
+            strings(input, 3, n),
+        );
         let mut rows = Vec::with_capacity(n);
         for i in 0..n {
             rows.push(match (&code[i], lon[i], lat[i], &spec[i]) {
-                (Some(c), Some(x), Some(y), Some(s)) => Some(bnd(c, s)?.covers_lonlat(x, y).map_err(|e| e.to_string())?),
+                (Some(c), Some(x), Some(y), Some(s)) => {
+                    Some(bnd(c, s)?.covers_lonlat(x, y).map_err(|e| e.to_string())?)
+                }
                 _ => None,
             });
         }
@@ -1690,11 +1761,19 @@ impl VScalar for BoundaryCoverage {
     type State = ();
     fn invoke(_: &(), input: &mut DataChunkHandle, out: &mut dyn WritableVector) -> R {
         let n = input.len();
-        let (code, gid, spec) = (strings(input, 0, n), strings(input, 1, n), strings(input, 2, n));
+        let (code, gid, spec) = (
+            strings(input, 0, n),
+            strings(input, 1, n),
+            strings(input, 2, n),
+        );
         let mut rows = Vec::with_capacity(n);
         for i in 0..n {
             rows.push(match (&code[i], &gid[i], &spec[i]) {
-                (Some(c), Some(g), Some(s)) => Some(bnd(c, s)?.coverage(codec::decode(g)?).map_err(|e| e.to_string())?),
+                (Some(c), Some(g), Some(s)) => Some(
+                    bnd(c, s)?
+                        .coverage(codec::decode(g)?)
+                        .map_err(|e| e.to_string())?,
+                ),
                 _ => None,
             });
         }
@@ -1713,14 +1792,27 @@ impl VScalar for BoundaryCellMatches {
     type State = ();
     fn invoke(_: &(), input: &mut DataChunkHandle, out: &mut dyn WritableVector) -> R {
         let n = input.len();
-        let (code, gid, spec, pred) = (strings(input, 0, n), strings(input, 1, n), strings(input, 2, n), strings(input, 3, n));
-        let t = if input.num_columns() > 4 { prims::<f64>(input, 4, n) } else { vec![None; n] };
+        let (code, gid, spec, pred) = (
+            strings(input, 0, n),
+            strings(input, 1, n),
+            strings(input, 2, n),
+            strings(input, 3, n),
+        );
+        let t = if input.num_columns() > 4 {
+            prims::<f64>(input, 4, n)
+        } else {
+            vec![None; n]
+        };
         let mut rows = Vec::with_capacity(n);
         for i in 0..n {
             rows.push(match (&code[i], &gid[i], &spec[i], &pred[i]) {
                 (Some(c), Some(g), Some(s), Some(p)) => {
                     let rule = crate::boundary::Rule::parse(p, t[i]).map_err(|e| e.to_string())?;
-                    Some(bnd(c, s)?.cell_matches(codec::decode(g)?, rule).map_err(|e| e.to_string())?)
+                    Some(
+                        bnd(c, s)?
+                            .cell_matches(codec::decode(g)?, rule)
+                            .map_err(|e| e.to_string())?,
+                    )
                 }
                 _ => None,
             });
@@ -1731,7 +1823,10 @@ impl VScalar for BoundaryCellMatches {
     fn signatures() -> Vec<ScalarFunctionSignature> {
         vec![
             sig(&[Varchar, Varchar, Varchar, Varchar], type_id(Boolean)),
-            sig(&[Varchar, Varchar, Varchar, Varchar, Double], type_id(Boolean)),
+            sig(
+                &[Varchar, Varchar, Varchar, Varchar, Double],
+                type_id(Boolean),
+            ),
         ]
     }
 }
@@ -1745,7 +1840,12 @@ impl VScalar for FileSha256 {
         let mut v = out.flat_vector();
         for (i, p) in strings(input, 0, n).into_iter().enumerate() {
             match p {
-                Some(p) => v.insert(i, crate::boundary::file_sha256(&p).map_err(|e| e.to_string())?.as_str()),
+                Some(p) => v.insert(
+                    i,
+                    crate::boundary::file_sha256(&p)
+                        .map_err(|e| e.to_string())?
+                        .as_str(),
+                ),
                 None => v.set_null(i),
             }
         }

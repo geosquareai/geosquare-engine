@@ -48,7 +48,15 @@ impl Part {
         let side = ((edges.len() as f64).sqrt() as usize).clamp(1, 1024);
         let (nx, ny) = (side, side);
         let mut buckets = vec![Vec::new(); nx * ny];
-        let mut p = Part { rings, ring_bbox, edges: Vec::new(), bbox, nx, ny, buckets: Vec::new() };
+        let mut p = Part {
+            rings,
+            ring_bbox,
+            edges: Vec::new(),
+            bbox,
+            nx,
+            ny,
+            buckets: Vec::new(),
+        };
         for (k, (a, b)) in edges.iter().enumerate() {
             let (c0, c1) = p.cols(a.0.min(b.0), a.0.max(b.0));
             let (r0, r1) = p.rows(a.1.min(b.1), a.1.max(b.1));
@@ -121,13 +129,20 @@ impl Part {
             (c0..=c1).any(|c| {
                 self.buckets[row * self.nx + c].iter().any(|&k| {
                     let (a, e) = self.edges[k as usize];
-                    a.0.max(e.0) >= r.0 && a.0.min(e.0) <= r.2 && a.1.max(e.1) >= r.1 && a.1.min(e.1) <= r.3
+                    a.0.max(e.0) >= r.0
+                        && a.0.min(e.0) <= r.2
+                        && a.1.max(e.1) >= r.1
+                        && a.1.min(e.1) <= r.3
                 })
             })
         });
         let full = (r.2 - r.0) * (r.3 - r.1);
         if !crossed {
-            return if self.covers(((r.0 + r.2) / 2.0, (r.1 + r.3) / 2.0)) { full } else { 0.0 };
+            return if self.covers(((r.0 + r.2) / 2.0, (r.1 + r.3) / 2.0)) {
+                full
+            } else {
+                0.0
+            };
         }
         let (mut s, mut t, mut u) = (Vec::new(), Vec::new(), Vec::new());
         let mut area = 0.0;
@@ -193,7 +208,9 @@ impl Boundary {
     /// The cell rule: CENTROID_COVERED, INTERSECTS or MIN_COVERAGE (with `min_coverage`).
     pub fn cell_matches(&self, c: Cell, rule: Rule) -> Result<bool, E> {
         Ok(match rule {
-            Rule::CoversPoint => return Err("COVERS_POINT is for points; use a cell predicate for cells".into()),
+            Rule::CoversPoint => {
+                return Err("COVERS_POINT is for points; use a cell predicate for cells".into())
+            }
             Rule::CentroidCovered => {
                 let b = geo::cell_bounds(self.domain, c).map_err(|e| e.to_string())?;
                 self.covers(((b.min_x + b.max_x) / 2.0, (b.min_y + b.max_y) / 2.0))
@@ -239,7 +256,10 @@ fn polygons_from_geojson(v: &Json, out: &mut Vec<Polygon>) -> Result<(), E> {
             .ok_or("bad GeoJSON ring")?
             .iter()
             .map(|p| match p.as_array().map(Vec::as_slice) {
-                Some([x, y, ..]) => Ok((x.as_f64().ok_or("bad coordinate")?, y.as_f64().ok_or("bad coordinate")?)),
+                Some([x, y, ..]) => Ok((
+                    x.as_f64().ok_or("bad coordinate")?,
+                    y.as_f64().ok_or("bad coordinate")?,
+                )),
                 _ => Err(E::from("bad GeoJSON position")),
             })
             .collect::<Result<_, _>>()?;
@@ -249,12 +269,22 @@ fn polygons_from_geojson(v: &Json, out: &mut Vec<Polygon>) -> Result<(), E> {
         Ok(pts)
     };
     let poly = |c: &Json| -> Result<Polygon, E> {
-        Ok(Polygon { rings: c.as_array().ok_or("bad GeoJSON polygon")?.iter().map(ring).collect::<Result<_, _>>()? })
+        Ok(Polygon {
+            rings: c
+                .as_array()
+                .ok_or("bad GeoJSON polygon")?
+                .iter()
+                .map(ring)
+                .collect::<Result<_, _>>()?,
+        })
     };
     match v.get("type").and_then(Json::as_str) {
         Some("Polygon") => out.push(poly(&v["coordinates"])?),
         Some("MultiPolygon") => {
-            for c in v["coordinates"].as_array().ok_or("bad GeoJSON MultiPolygon")? {
+            for c in v["coordinates"]
+                .as_array()
+                .ok_or("bad GeoJSON MultiPolygon")?
+            {
                 out.push(poly(c)?);
             }
         }
@@ -319,24 +349,42 @@ pub fn load(
 ) -> Result<Arc<Boundary>, E> {
     // Long texts are keyed by their length and ends, not hashed whole on every call.
     let key = if spec.len() > 1024 {
-        format!("{}|{}|{}|{}|{:?}", d.code, spec.len(), &spec[..256], &spec[spec.len() - 256..], sha256)
+        format!(
+            "{}|{}|{}|{}|{:?}",
+            d.code,
+            spec.len(),
+            &spec[..256],
+            &spec[spec.len() - 256..],
+            sha256
+        )
     } else {
         format!("{}|{spec}|{sha256:?}", d.code)
     };
     if let Some(b) = cache().lock().unwrap().get(&key) {
         return Ok(b.clone());
     }
-    let bytes: Vec<u8> = if looks_like_text(spec) { spec.as_bytes().to_vec() } else { read(spec)? };
+    let bytes: Vec<u8> = if looks_like_text(spec) {
+        spec.as_bytes().to_vec()
+    } else {
+        read(spec)?
+    };
     if let Some(want) = sha256 {
         use sha2::{Digest, Sha256};
-        let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        let got: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         if !got.eq_ignore_ascii_case(want.trim()) {
             return Err(format!("boundary SHA-256 mismatch: expected {want}, got {got}").into());
         }
     }
     let text = std::str::from_utf8(&bytes).map_err(|_| "boundary file is not UTF-8 text")?;
-    let polys = crate::polyfill::to_grid(d, parse_text(text)?, "EPSG:4326", true).map_err(|e| e.to_string())?;
-    let parts: Vec<Part> = polys.into_iter().filter_map(|p| Part::new(p.rings)).collect();
+    let polys = crate::polyfill::to_grid(d, parse_text(text)?, "EPSG:4326", true)
+        .map_err(|e| e.to_string())?;
+    let parts: Vec<Part> = polys
+        .into_iter()
+        .filter_map(|p| Part::new(p.rings))
+        .collect();
     let b = Arc::new(Boundary { parts, domain: d });
     cache().lock().unwrap().insert(key, b.clone());
     Ok(b)
@@ -346,11 +394,15 @@ pub fn load(
 pub fn read_file(path: &str) -> Result<Vec<u8>, E> {
     #[cfg(not(target_family = "wasm"))]
     if !path.contains("://") {
-        return std::fs::read(path).map_err(|e| format!("boundary file {path} cannot be read: {e}").into());
+        return std::fs::read(path)
+            .map_err(|e| format!("boundary file {path} cannot be read: {e}").into());
     }
     let lease = crate::sql::lease().map_err(|e| e.to_string())?;
-    let rows = crate::sql::query_text_on(&lease, &format!("SELECT content FROM read_text({})", crate::sql::lit(path)))
-        .map_err(|e| format!("boundary file {path} cannot be read: {e}"))?;
+    let rows = crate::sql::query_text_on(
+        &lease,
+        &format!("SELECT content FROM read_text({})", crate::sql::lit(path)),
+    )
+    .map_err(|e| format!("boundary file {path} cannot be read: {e}"))?;
     rows.into_iter()
         .next()
         .and_then(|r| r.into_iter().next().flatten())
@@ -361,7 +413,10 @@ pub fn read_file(path: &str) -> Result<Vec<u8>, E> {
 /// SHA-256 of a file's bytes, hex.
 pub fn file_sha256(path: &str) -> Result<String, E> {
     use sha2::{Digest, Sha256};
-    Ok(Sha256::digest(read_file(path)?).iter().map(|b| format!("{b:02x}")).collect())
+    Ok(Sha256::digest(read_file(path)?)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 #[cfg(test)]
@@ -373,7 +428,12 @@ mod tests {
         let sq = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
         let hole = vec![(4.0, 4.0), (6.0, 4.0), (6.0, 6.0), (4.0, 6.0)];
         let p = Part::new(vec![sq, hole]).unwrap();
-        assert!(p.covers((1.0, 1.0)) && p.covers((0.0, 5.0)) && !p.covers((5.0, 5.0)) && !p.covers((11.0, 5.0)));
+        assert!(
+            p.covers((1.0, 1.0))
+                && p.covers((0.0, 5.0))
+                && !p.covers((5.0, 5.0))
+                && !p.covers((11.0, 5.0))
+        );
         assert!(p.covers((4.0, 5.0)));
         assert!((p.area_in((0.0, 0.0, 10.0, 10.0)) - 96.0).abs() < 1e-9);
         assert!((p.area_in((9.0, 9.0, 11.0, 11.0)) - 1.0).abs() < 1e-9);

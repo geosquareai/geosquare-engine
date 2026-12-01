@@ -220,10 +220,15 @@ pub fn parse_label(label: &str, grain: &Grain) -> Result<i64, E> {
             if b[4] != b'-' || b[5] != b'W' {
                 return Err(bad(label, grain, "wrong format (YYYY-Www, ISO week)"));
             }
-            let w = digits(&b[6..8]).ok_or_else(|| bad(label, grain, "wrong format (YYYY-Www, ISO week)"))?;
+            let w = digits(&b[6..8])
+                .ok_or_else(|| bad(label, grain, "wrong format (YYYY-Www, ISO week)"))?;
             let weeks = (iso_week1(year + 1) - iso_week1(year)) / 7;
             if w < 1 || w > weeks {
-                return Err(bad(label, grain, &format!("ISO week-year {year:04} has weeks 01 to {weeks}")));
+                return Err(bad(
+                    label,
+                    grain,
+                    &format!("ISO week-year {year:04} has weeks 01 to {weeks}"),
+                ));
             }
             return Ok((iso_week1(year) + 7 * (w - 1)) * 86_400);
         }
@@ -402,7 +407,9 @@ pub fn nest_error(fine: &Grain, coarse: &Grain) -> String {
             "{} periods do not nest in {}{} periods",
             fine.name(),
             coarse.name(),
-            coarse.bucket.map_or(String::new(), |b| format!(" ({b}-hour)"))
+            coarse
+                .bucket
+                .map_or(String::new(), |b| format!(" ({b}-hour)"))
         )
     }
 }
@@ -458,7 +465,9 @@ pub fn time_rule(semantics: &str, declared: Option<&str>) -> Result<&'static str
             Some("min") => Ok("min"),
             Some("max") => Ok("max"),
             Some("sum") => Ok("sum"),
-            _ => Err("MEASUREMENT needs a declared time_aggregation of mean, min, max or sum".into()),
+            _ => {
+                Err("MEASUREMENT needs a declared time_aggregation of mean, min, max or sum".into())
+            }
         },
         other => Err(format!("{other} cannot be rolled up in time").into()),
     }
@@ -537,15 +546,27 @@ mod tests {
 
     #[test]
     fn weeks_and_quarters() {
-        let (w, q, m, d, y) = (g("week", None), g("quarter", None), g("month", None), g("day", None), g("year", None));
+        let (w, q, m, d, y) = (
+            g("week", None),
+            g("quarter", None),
+            g("month", None),
+            g("day", None),
+            g("year", None),
+        );
         let day = |t: i64| label_at(t, &d);
         // ISO weeks: 2026-W01 starts Monday 2025-12-29; 2020 has 53 weeks, 2021 52.
         let (s, e) = interval("2026-W01", &w).unwrap();
         assert_eq!((day(s), day(e)), ("2025-12-29".into(), "2026-01-05".into()));
         assert!(parse_label("2020-W53", &w).is_ok() && parse_label("2021-W53", &w).is_err());
         assert!(parse_label("2026-W00", &w).is_err() && parse_label("2026-w01", &w).is_err());
-        assert_eq!(label_containing(parse_label("2021-01-03", &d).unwrap(), &w), "2020-W53");
-        assert_eq!(label_containing(parse_label("2024-12-30", &d).unwrap(), &w), "2025-W01");
+        assert_eq!(
+            label_containing(parse_label("2021-01-03", &d).unwrap(), &w),
+            "2020-W53"
+        );
+        assert_eq!(
+            label_containing(parse_label("2024-12-30", &d).unwrap(), &w),
+            "2025-W01"
+        );
         assert_eq!(next_label("2020-W53", &w).unwrap(), "2021-W01");
         assert!(parse_label("0001-W01", &w).is_ok() && interval("9999-W52", &w).is_err());
         // every day of 400 years: its week holds it and weeks follow each other
@@ -554,7 +575,10 @@ mod tests {
         while t < parse_label("2400-01-03", &d).unwrap() {
             let l = label_containing(t, &w);
             let (a, b) = interval(&l, &w).unwrap();
-            assert!(a <= t && t < b && b - a == 7 * 86_400 && weekday(a / 86_400) == 0, "{l}");
+            assert!(
+                a <= t && t < b && b - a == 7 * 86_400 && weekday(a / 86_400) == 0,
+                "{l}"
+            );
             if l != prev {
                 if !prev.is_empty() {
                     assert_eq!(next_label(&prev, &w).unwrap(), l);
@@ -567,21 +591,48 @@ mod tests {
         // quarters
         let (s, e) = interval("2026-Q4", &q).unwrap();
         assert_eq!((day(s), day(e)), ("2026-10-01".into(), "2027-01-01".into()));
-        assert!(parse_label("2026-Q5", &q).is_err() && parse_label("2026-Q0", &q).is_err() && parse_label("2026-11", &q).is_err());
+        assert!(
+            parse_label("2026-Q5", &q).is_err()
+                && parse_label("2026-Q0", &q).is_err()
+                && parse_label("2026-11", &q).is_err()
+        );
         assert!(parse_label("2026-Q1", &m).is_err());
         assert_eq!(next_label("2026-Q4", &q).unwrap(), "2027-Q1");
         // nesting: month in quarter in year, day in week; a week nests in nothing coarser
         assert!(nests(&m, &q) && nests(&q, &y) && nests(&d, &w) && nests(&g("hour", Some(4)), &w));
-        assert!(!nests(&w, &m) && !nests(&w, &q) && !nests(&w, &y) && !nests(&q, &m) && !nests(&m, &w));
+        assert!(
+            !nests(&w, &m) && !nests(&w, &q) && !nests(&w, &y) && !nests(&q, &m) && !nests(&m, &w)
+        );
         assert_eq!(rollup_label("2026-11-19", &d, &q).unwrap(), "2026-Q4");
         assert_eq!(rollup_label("2026-11", &m, &q).unwrap(), "2026-Q4");
         assert_eq!(rollup_label("2026-Q4", &q, &y).unwrap(), "2026");
-        assert_eq!(rollup_label("2026-01-01T08", &g("hour", Some(4)), &w).unwrap(), "2026-W01");
-        assert!(rollup_label("2026-W05", &w, &m).unwrap_err().to_string().contains("straddle"));
-        assert_eq!(relation(("2026-W05", &w), ("2026-01", &m)).unwrap(), "overlap");
-        assert_eq!(relation(("2026-Q1", &q), ("2026-02", &m)).unwrap(), "contains");
-        assert_eq!(relation(("2026-W10", &w), ("2026-Q1", &q)).unwrap(), "contained");
-        assert_eq!(relation(("2026-W14", &w), ("2026-Q1", &q)).unwrap(), "overlap");
-        assert_eq!(relation(("2026-W15", &w), ("2026-Q1", &q)).unwrap(), "disjoint");
+        assert_eq!(
+            rollup_label("2026-01-01T08", &g("hour", Some(4)), &w).unwrap(),
+            "2026-W01"
+        );
+        assert!(rollup_label("2026-W05", &w, &m)
+            .unwrap_err()
+            .to_string()
+            .contains("straddle"));
+        assert_eq!(
+            relation(("2026-W05", &w), ("2026-01", &m)).unwrap(),
+            "overlap"
+        );
+        assert_eq!(
+            relation(("2026-Q1", &q), ("2026-02", &m)).unwrap(),
+            "contains"
+        );
+        assert_eq!(
+            relation(("2026-W10", &w), ("2026-Q1", &q)).unwrap(),
+            "contained"
+        );
+        assert_eq!(
+            relation(("2026-W14", &w), ("2026-Q1", &q)).unwrap(),
+            "overlap"
+        );
+        assert_eq!(
+            relation(("2026-W15", &w), ("2026-Q1", &q)).unwrap(),
+            "disjoint"
+        );
     }
 }

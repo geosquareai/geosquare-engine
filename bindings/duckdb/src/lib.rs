@@ -5,10 +5,15 @@
 //! `geosquare-engine` bindings.
 
 mod avro;
+mod boundary;
+mod compact;
+mod compact_store;
 mod content_hash;
+mod crosswalk;
 mod dataset;
 mod detect_fn;
 mod equal_area;
+mod geoagg;
 mod geom;
 mod grid;
 mod iceberg;
@@ -25,11 +30,6 @@ mod rows;
 mod sql;
 mod storage;
 mod tables;
-mod boundary;
-mod compact;
-mod compact_store;
-mod crosswalk;
-mod geoagg;
 mod timecube;
 mod timequery;
 mod v1;
@@ -243,7 +243,11 @@ unsafe fn register_dataset_functions(
                 con,
                 "write_compact_set",
                 vec![Text, Text],
-                vec![("domain_code", Text), ("canonicalize", Bool), ("mode", Text)],
+                vec![
+                    ("domain_code", Text),
+                    ("canonicalize", Bool),
+                    ("mode", Text),
+                ],
                 compact_store::plan_write,
                 pool.clone(),
             )?;
@@ -455,11 +459,32 @@ unsafe fn register_dataset_functions(
             )?;
             let mut tg = vec![("tag", Text), ("snapshot_id", Int)];
             tg.extend(s3_named());
-            sql::register(con, "tag_cell_dataset", vec![Text], tg, maintenance::plan_tag, pool.clone())?;
+            sql::register(
+                con,
+                "tag_cell_dataset",
+                vec![Text],
+                tg,
+                maintenance::plan_tag,
+                pool.clone(),
+            )?;
             let mut ut = vec![("tag", Text)];
             ut.extend(s3_named());
-            sql::register(con, "untag_cell_dataset", vec![Text], ut, maintenance::plan_untag, pool.clone())?;
-            sql::register(con, "cell_dataset_snapshots", vec![Text], vec![], maintenance::plan_snapshots, pool.clone())?;
+            sql::register(
+                con,
+                "untag_cell_dataset",
+                vec![Text],
+                ut,
+                maintenance::plan_untag,
+                pool.clone(),
+            )?;
+            sql::register(
+                con,
+                "cell_dataset_snapshots",
+                vec![Text],
+                vec![],
+                maintenance::plan_snapshots,
+                pool.clone(),
+            )?;
             sql::register(
                 con,
                 "write_cell_dataset",

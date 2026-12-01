@@ -160,7 +160,11 @@ fn expire(
     for (i, s) in snaps.iter().enumerate() {
         let id = s.get("snapshot-id").and_then(Json::as_i64);
         let ts = s.get("timestamp-ms").and_then(Json::as_i64).unwrap_or(0);
-        if id == current || i < retain || older_than.is_some_and(|t| ts >= t) || referenced.contains(&id) {
+        if id == current
+            || i < retain
+            || older_than.is_some_and(|t| ts >= t)
+            || referenced.contains(&id)
+        {
             keep_ids.insert(id);
         }
     }
@@ -327,7 +331,10 @@ pub fn plan_tag(p: &Params) -> Result<Plan, E> {
     let s3 = writer::s3_params_pub(p);
     Ok(Plan::Action(
         Box::new(move || set_ref(&path, &tag, Some(snapshot), &s3)),
-        ["path", "tag", "snapshot_id", "metadata"].iter().map(|s| s.to_string()).collect(),
+        ["path", "tag", "snapshot_id", "metadata"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
     ))
 }
 
@@ -338,12 +345,18 @@ pub fn plan_untag(p: &Params) -> Result<Plan, E> {
     let s3 = writer::s3_params_pub(p);
     Ok(Plan::Action(
         Box::new(move || set_ref(&path, &tag, None, &s3)),
-        ["path", "tag", "snapshot_id", "metadata"].iter().map(|s| s.to_string()).collect(),
+        ["path", "tag", "snapshot_id", "metadata"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
     ))
 }
 
 fn tag_name(p: &Params) -> Result<String, E> {
-    let tag = p.text("tag").map(|t| t.trim().to_string()).unwrap_or_default();
+    let tag = p
+        .text("tag")
+        .map(|t| t.trim().to_string())
+        .unwrap_or_default();
     if tag.is_empty() {
         return Err("pass tag := '<name>' (e.g. 'release-2026-11')".into());
     }
@@ -366,18 +379,35 @@ fn set_ref(
     let store = Storage::for_path(&lease, &root, s3)?;
     let src = dataset::open(&lease, &root)?;
     let dataset::Layout::Iceberg { metadata } = &src.layout else {
-        return Err("snapshot tags are for Iceberg tables (flat and partitioned folders have no snapshots)".into());
+        return Err(
+            "snapshot tags are for Iceberg tables (flat and partitioned folders have no snapshots)"
+                .into(),
+        );
     };
     let hint_path = join(&root, "metadata/version-hint.text");
     let hint_tag = store.version_tag(&hint_path)?;
     let mut meta = dataset::metadata_json(&lease, metadata)?;
-    let existing = meta.pointer(&format!("/refs/{}", tag.replace('~', "~0").replace('/', "~1"))).cloned();
+    let existing = meta
+        .pointer(&format!(
+            "/refs/{}",
+            tag.replace('~', "~0").replace('/', "~1")
+        ))
+        .cloned();
     let row = |id: Option<i64>, m: &str| {
-        vec![vec![Some(root.clone()), Some(tag.to_string()), id.map(|i| i.to_string()), Some(m.to_string())]]
+        vec![vec![
+            Some(root.clone()),
+            Some(tag.to_string()),
+            id.map(|i| i.to_string()),
+            Some(m.to_string()),
+        ]]
     };
     let id = match snapshot {
         Some(given) => {
-            let id = match given.or_else(|| meta.get("current-snapshot-id").and_then(Json::as_i64).filter(|i| *i >= 0)) {
+            let id = match given.or_else(|| {
+                meta.get("current-snapshot-id")
+                    .and_then(Json::as_i64)
+                    .filter(|i| *i >= 0)
+            }) {
                 Some(i) => i,
                 None => return Err("the table has no snapshot to tag".into()),
             };
@@ -409,7 +439,9 @@ fn set_ref(
         None => {
             match &existing {
                 Some(r) if r.get("type").and_then(Json::as_str) == Some("tag") => {}
-                Some(_) => return Err(format!("{tag:?} is a branch of the table, not a tag").into()),
+                Some(_) => {
+                    return Err(format!("{tag:?} is a branch of the table, not a tag").into())
+                }
                 None => return Err(format!("the table has no tag {tag:?}").into()),
             }
             None
@@ -427,7 +459,9 @@ fn set_ref(
             refs.insert(tag.to_string(), json!({"snapshot-id": i, "type": "tag"}));
             None
         }
-        None => refs.remove(tag).and_then(|r| r.get("snapshot-id").and_then(Json::as_i64)),
+        None => refs
+            .remove(tag)
+            .and_then(|r| r.get("snapshot-id").and_then(Json::as_i64)),
     };
     let prev_ts = obj.get("last-updated-ms").cloned().unwrap_or(json!(now));
     obj.insert("last-updated-ms".into(), json!(now));
@@ -461,17 +495,36 @@ pub fn plan_snapshots(p: &Params) -> Result<Plan, E> {
     let meta = dataset::metadata_json(&lease, metadata)?;
     let current = meta.get("current-snapshot-id").and_then(Json::as_i64);
     let mut tags: std::collections::HashMap<i64, Vec<String>> = Default::default();
-    for (name, r) in meta.get("refs").and_then(Json::as_object).into_iter().flatten() {
+    for (name, r) in meta
+        .get("refs")
+        .and_then(Json::as_object)
+        .into_iter()
+        .flatten()
+    {
         if r.get("type").and_then(Json::as_str) == Some("tag") {
             if let Some(id) = r.get("snapshot-id").and_then(Json::as_i64) {
                 tags.entry(id).or_default().push(name.clone());
             }
         }
     }
-    let mut snaps: Vec<&Json> = meta.get("snapshots").and_then(Json::as_array).into_iter().flatten().collect();
-    snaps.sort_by_key(|s| (s.get("timestamp-ms").and_then(Json::as_i64).unwrap_or(0), s.get("sequence-number").and_then(Json::as_i64).unwrap_or(0)));
+    let mut snaps: Vec<&Json> = meta
+        .get("snapshots")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .collect();
+    snaps.sort_by_key(|s| {
+        (
+            s.get("timestamp-ms").and_then(Json::as_i64).unwrap_or(0),
+            s.get("sequence-number").and_then(Json::as_i64).unwrap_or(0),
+        )
+    });
     let int = |v: Option<i64>| v.map_or("NULL::BIGINT".into(), |n| format!("{n}::BIGINT"));
-    let summary = |s: &Json, k: &str| s.pointer(&format!("/summary/{k}")).and_then(Json::as_str).and_then(|v| v.parse::<i64>().ok());
+    let summary = |s: &Json, k: &str| {
+        s.pointer(&format!("/summary/{k}"))
+            .and_then(Json::as_str)
+            .and_then(|v| v.parse::<i64>().ok())
+    };
     let rows: Vec<String> = snaps
         .iter()
         .map(|s| {
@@ -481,12 +534,20 @@ pub fn plan_snapshots(p: &Params) -> Result<Plan, E> {
             format!(
                 "({}, TIMESTAMP {}, {}, {}, {}, {}, {}, [{}]::VARCHAR[])",
                 int(id),
-                lit(&writer::timestamp_text(s.get("timestamp-ms").and_then(Json::as_i64).unwrap_or(0))),
-                s.pointer("/summary/operation").and_then(Json::as_str).map_or("NULL::VARCHAR".into(), lit),
+                lit(&writer::timestamp_text(
+                    s.get("timestamp-ms").and_then(Json::as_i64).unwrap_or(0)
+                )),
+                s.pointer("/summary/operation")
+                    .and_then(Json::as_str)
+                    .map_or("NULL::VARCHAR".into(), lit),
                 int(summary(s, "total-records")),
                 int(summary(s, "added-records")),
                 int(s.get("parent-snapshot-id").and_then(Json::as_i64)),
-                if id.is_some() && id == current { "true" } else { "false" },
+                if id.is_some() && id == current {
+                    "true"
+                } else {
+                    "false"
+                },
                 t.iter().map(|x| lit(x)).collect::<Vec<_>>().join(", ")
             )
         })
