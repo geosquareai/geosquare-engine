@@ -192,6 +192,7 @@ unsafe fn register_dataset_functions(
                 ("mode", Text),
                 ("partition_level", Int),
                 ("row_group_size", Int),
+                ("page_index", Bool),
                 ("value_semantics", Text),
                 ("aggregation_rule", Text),
                 ("value_fields", Text),
@@ -428,7 +429,12 @@ unsafe fn register_dataset_functions(
                 writer::plan_alter,
                 pool.clone(),
             )?;
-            let mut cp = vec![("partition_level", Int)];
+            let mut cp = vec![
+                ("partition_level", Int),
+                ("row_group_size", Int),
+                ("page_index", Bool),
+                ("target", Text),
+            ];
             cp.extend(s3_named());
             sql::register(
                 con,

@@ -1793,6 +1793,65 @@ fn downscale_split(rules: &crate::metadata::PerColumn, name: &str, semantics: Op
     }
 }
 
+/// Most packed_id ranges a read filters on (`GEOSQUARE_V2_KEY_RANGES`, default 32; 1 is the
+/// single min..max range of 0.3.0).
+fn max_key_ranges() -> usize {
+    std::env::var("GEOSQUARE_V2_KEY_RANGES")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(32)
+        .max(1)
+}
+
+/// At most `max` ranges covering the sorted, distinct ids: split at the largest gaps. A query
+/// area that crosses a 100 km partition (or holds several far-apart blocks of it in packed_id
+/// order) then skips the row groups and pages between its blocks; one min..max range read
+/// most of both files.
+pub(crate) fn key_ranges(sorted: &[i64], max: usize) -> Vec<(i64, i64)> {
+    let (Some(&first), Some(&last)) = (sorted.first(), sorted.last()) else {
+        return Vec::new();
+    };
+    let mut gaps: Vec<(i64, usize)> = sorted
+        .windows(2)
+        .enumerate()
+        .filter(|(_, w)| w[1] - w[0] > 1)
+        .map(|(i, w)| (w[1] - w[0], i + 1))
+        .collect();
+    if max <= 1 || gaps.is_empty() {
+        return vec![(first, last)];
+    }
+    if gaps.len() >= max {
+        gaps.select_nth_unstable_by(max - 2, |a, b| b.0.cmp(&a.0));
+        gaps.truncate(max - 1);
+    }
+    let mut cuts: Vec<usize> = gaps.into_iter().map(|(_, i)| i).collect();
+    cuts.sort_unstable();
+    let mut out = Vec::with_capacity(cuts.len() + 1);
+    let mut start = 0;
+    for c in cuts {
+        out.push((sorted[start], sorted[c - 1]));
+        start = c;
+    }
+    out.push((sorted[start], last));
+    out
+}
+
+/// SQL condition: `col` in one of the ranges (FALSE for none).
+fn range_filter(col: &str, ranges: &[(i64, i64)]) -> String {
+    match ranges {
+        [] => "FALSE".into(),
+        [(a, b)] => format!("{col} BETWEEN {a} AND {b}"),
+        _ => format!(
+            "({})",
+            ranges
+                .iter()
+                .map(|(a, b)| if a == b { format!("{col} = {a}") } else { format!("{col} BETWEEN {a} AND {b}") })
+                .collect::<Vec<_>>()
+                .join(" OR ")
+        ),
+    }
+}
+
 /// Rows of one dataset for the query cells `keys`. `keys.level` may be finer than the dataset:
 /// each cell then takes its ancestor's row (`downscale_rule`). The dataset's files are picked
 /// from the cells (Iceberg: partition values from the cached manifests; partitioned: the
@@ -1837,7 +1896,7 @@ fn plan_part(p: &Params, o: Opened, keys: &Keys, multi: bool) -> Result<(Plan, Q
     let mut sorted = anc.clone();
     sorted.sort_unstable();
     sorted.dedup();
-    let (lo, hi) = (sorted.first().copied().unwrap_or(0), sorted.last().copied().unwrap_or(-1));
+    let key_filter = range_filter("d.packed_id", &key_ranges(&sorted, max_key_ranges()));
     let mut row_cols = vec![
         ("packed_id".to_string(), Col::I64(keys.packed.clone())),
         ("gid".to_string(), Col::Str(keys.gids.clone())),
@@ -1930,7 +1989,7 @@ fn plan_part(p: &Params, o: Opened, keys: &Keys, multi: bool) -> Result<(Plan, Q
                 };
                 let sql = format!(
                     "SELECT {} FROM {from} AS d JOIN {k_sql} AS k ON d.packed_id = k.{join_pk} \
-                     WHERE d.packed_id BETWEEN {lo} AND {hi}",
+                     WHERE {key_filter}",
                     cols.join(", ")
                 );
                 let plan = Plan::Typed(sql, format!("SELECT {}", probe.join(", ")));
@@ -1969,7 +2028,7 @@ fn plan_part(p: &Params, o: Opened, keys: &Keys, multi: bool) -> Result<(Plan, Q
         return Err("dataset has neither a packed_id nor a gid column".into());
     }
     let on = if has_pk {
-        format!("d.packed_id = k.{join_pk} WHERE d.packed_id BETWEEN {lo} AND {hi}")
+        format!("d.packed_id = k.{join_pk} WHERE {key_filter}")
     } else {
         // No packed_id in the files (the flat time cube): take it from the query cells.
         format!("d.gid = k.{join_gid}")
@@ -2348,4 +2407,21 @@ pub fn plan_content_hashes(p: &Params) -> Result<Plan, E> {
             rows.join(", ")
         )
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::key_ranges;
+
+    #[test]
+    fn ranges_split_at_largest_gaps() {
+        let ids = [1, 2, 3, 100, 101, 1000, 1001, 1002, 5000];
+        assert_eq!(key_ranges(&ids, 1), vec![(1, 5000)]);
+        assert_eq!(key_ranges(&ids, 2), vec![(1, 1002), (5000, 5000)]);
+        assert_eq!(key_ranges(&ids, 3), vec![(1, 101), (1000, 1002), (5000, 5000)]);
+        assert_eq!(key_ranges(&ids, 64), vec![(1, 3), (100, 101), (1000, 1002), (5000, 5000)]);
+        assert_eq!(key_ranges(&[7], 32), vec![(7, 7)]);
+        assert!(key_ranges(&[], 32).is_empty());
+        assert_eq!(key_ranges(&[4, 5, 6], 32), vec![(4, 6)]);
+    }
 }

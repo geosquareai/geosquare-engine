@@ -257,14 +257,21 @@ must_read = ["bounds read day", "bounds area", "bounds flat read", "gov iceberg 
              "gov flat validate", "gov info", "1.1 quarterly read", "1.1 quarterly validate", "tagged read", "altered read", "altered area"]
 for label in must_read:
     assert "error" not in old3[label] and old3[label] == new3[label], (label, old3[label], new3[label])
-for label in ("week read", "quarter read"):     # new period types: refused by the other build
-    assert "unknown period_type" in old3[label].get("error", ""), (label, old3[label])
-assert "error" in old_w["append to bounds cube"], old_w   # the other build cannot append without the bounds columns
-# documented limits of the other build: its time_rollup groups by the bounds too (one row per day),
-# it does not pick a vintage, its writes reset the refs (tags) and its expire drops tagged snapshots
-assert old3["bounds rollup"]["rows"][0][0] > new3["bounds rollup"]["rows"][0][0], old3["bounds rollup"]
-assert old3["vintages day"]["rows"][0][0] == 2 * new3["vintages day"]["rows"][0][0], (old3["vintages day"], new3["vintages day"])
-assert after["tags after other-build append"]["rows"] == [["None"]] and after["tags after other-build expire"]["rows"] == [["None"]], after
+if "error" not in old3["week read"]:
+    # the other build is 0.3.0 or later: it knows every 0.3.0 option
+    for label, _, _ in reads:
+        assert "error" not in old3[label] and old3[label] == new3[label], (label, old3[label], new3[label])
+    assert all("error" not in r for r in old_w.values()), old_w
+    assert after["tags after other-build append"]["rows"] == [["['release-1']"]] and after["tags after other-build expire"]["rows"] == [["['release-1']"]], after
+else:
+    for label in ("week read", "quarter read"):     # new period types: refused by builds before 0.3.0
+        assert "unknown period_type" in old3[label].get("error", ""), (label, old3[label])
+    assert "error" in old_w["append to bounds cube"], old_w   # the other build cannot append without the bounds columns
+    # documented limits of builds before 0.3.0: time_rollup groups by the bounds too (one row per
+    # day), no vintage is picked, writes reset the refs (tags) and expire drops tagged snapshots
+    assert old3["bounds rollup"]["rows"][0][0] > new3["bounds rollup"]["rows"][0][0], old3["bounds rollup"]
+    assert old3["vintages day"]["rows"][0][0] == 2 * new3["vintages day"]["rows"][0][0], (old3["vintages day"], new3["vintages day"])
+    assert after["tags after other-build append"]["rows"] == [["None"]] and after["tags after other-build expire"]["rows"] == [["None"]], after
 assert "error" not in old_w["append to gov"] and "gsq.card_version" in after["gov after other-build append"]["rows"][0][1], (old_w, after)
 print("compat OK:", len(battery(d)) * 2, "existing calls identical on both builds;",
       "other build on new options:", {k: v.get("error", "ok")[:90] for k, v in old_l.items()}, d)

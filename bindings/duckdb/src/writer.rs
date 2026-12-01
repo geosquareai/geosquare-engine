@@ -72,7 +72,17 @@ pub struct Options {
     domain_code: Option<String>,
     level: Option<i64>,
     partition_level: Option<i64>,
-    row_group_size: i64,
+    /// Rows per Parquet row group. None: the dataset's stored value (`dataset_info.row_group_size`),
+    /// 8192 for a dataset written before 0.4.0, DEFAULT_ROW_GROUP_SIZE for a new one. `write`
+    /// resolves it before anything is written.
+    row_group_size: Option<i64>,
+    /// `page_index`: write the Parquet page index (column and offset index) with small data
+    /// pages, so DuckDB 2.0.1+ reads only the pages of a row group a query needs. None: the
+    /// dataset's stored choice (`dataset_info.page_index`), else false. Needs DuckDB 2.0.1+ to
+    /// write; resolved by `write`.
+    page_index: Option<bool>,
+    /// The page index is written by this write (`page_index` and a DuckDB that can).
+    write_page_index: bool,
     value_semantics: String,
     aggregation_rule: Option<String>,
     value_fields: Option<String>,
@@ -253,7 +263,9 @@ pub fn plan_write(p: &Params) -> Result<Plan, E> {
         domain_code: p.text("domain_code"),
         level: p.int("level"),
         partition_level: p.int("partition_level"),
-        row_group_size: p.int("row_group_size").unwrap_or(8192),
+        row_group_size: p.int("row_group_size"),
+        page_index: p.int("page_index").map(|v| v != 0),
+        write_page_index: false,
         value_semantics: p
             .text("value_semantics")
             .unwrap_or_else(|| "MEASUREMENT".into()),
@@ -344,9 +356,7 @@ pub fn plan_write(p: &Params) -> Result<Plan, E> {
     if o.mode == "append" && o.layout != "iceberg" {
         return Err("mode 'append' is only for layout 'iceberg' (a contract folder embeds row_count in every file)".into());
     }
-    if o.row_group_size < 1 {
-        return Err("row_group_size must be positive".into());
-    }
+    check_layout_params(o.row_group_size)?;
     let columns = ["layout", "location", "files", "rows"]
         .iter()
         .map(|s| s.to_string())
@@ -613,6 +623,30 @@ fn path_bits(level: u8) -> u32 {
     packing::path_bits(level)
 }
 
+/// Rows per row group of a new dataset ("p5r128k", 2026-12): with 100 km partitions a level-12
+/// table has one or two files per 100 km and footers of a few hundred KB.
+pub const DEFAULT_ROW_GROUP_SIZE: i64 = 131_072;
+/// Rows per row group of a dataset written before 0.4.0 without `row_group_size` (the 0.3.0
+/// default); used for appends to and compaction of such a dataset unless the call gives one.
+const LEGACY_ROW_GROUP_SIZE: i64 = 8192;
+/// Uncompressed bytes per data page when the page index is written (DuckDB's default puts a
+/// whole column chunk in one page, so the index could skip nothing).
+const DATA_PAGE_BYTES: i64 = 64 * 1024;
+/// Most cells along one side of a default partition: 2000 x 2000 level-12 cells (50 m) in a
+/// level-5 (100 km) partition.
+const PARTITION_SIDE: u64 = 2000;
+
+/// Partition level of a new level-`level` dataset written without `partition_level`: the
+/// coarsest level whose cells hold at most 2000 x 2000 dataset cells. Levels alternate 5x5 and
+/// 2x2 subdivisions, so that is `level - 7` for even levels (12 -> 5, 100 km; 10 -> 3) and
+/// `level - 6` for odd levels (11 -> 5; 9 -> 3, 1000 km), at least 1.
+pub fn default_partition_level(level: u8) -> u8 {
+    let side = |l: u8| codec::side_cell_count(l).unwrap_or(1);
+    (1..=level.max(1))
+        .find(|p| side(level) / side(*p).max(1) <= PARTITION_SIDE)
+        .unwrap_or(level.max(1))
+}
+
 /// Iceberg truncate width for partitioning level-`level` packed ids at `partition_level`.
 pub fn truncate_width(level: u8, partition_level: u8) -> i64 {
     1i64 << (path_bits(level) - path_bits(partition_level) + 1)
@@ -767,12 +801,25 @@ fn rollup_query(lease: &Lease, query: &str, r: i64, o: &Options) -> Result<Strin
 /// partition level, keeping its metadata (value fields with units and rules, source,
 /// coverage, notes, title, description, period, version, column descriptions). Iceberg: one
 /// new snapshot; run expire_snapshots afterwards to delete the old files.
+///
+/// Re-layout: `partition_level`, `row_group_size` and `page_index` rewrite it with another layout
+/// (stored, so later appends keep it); without them the dataset keeps its own. `target := path`
+/// writes the compacted copy to a new location instead (refused if something is there): same
+/// rows and metadata (manifest, column semantics and rules, stored roll-up rules, time cube
+/// settings, vintages, default period, governance, gsq.* properties, embed_manifest); a new
+/// Iceberg table with one snapshot (the source's history and tags stay with the source).
 pub fn plan_compact(p: &Params) -> Result<Plan, E> {
     let path = p.pos_text(0, "path")?;
-    let partition_level = p.int("partition_level");
+    let layout = Relayout {
+        partition_level: p.int("partition_level"),
+        row_group_size: p.int("row_group_size"),
+        page_index: p.int("page_index").map(|v| v != 0),
+        target: p.text("target"),
+    };
+    check_layout_params(layout.row_group_size)?;
     let s3 = s3_params(p);
     Ok(Plan::Action(
-        Box::new(move || compact(&path, partition_level, &s3)),
+        Box::new(move || compact(&path, &layout, &s3)),
         ["layout", "location", "files", "rows"]
             .iter()
             .map(|s| s.to_string())
@@ -805,13 +852,29 @@ fn current_partition_level(manifest: &Json) -> Option<i64> {
     None
 }
 
-fn compact(
-    path: &str,
+/// Layout options of compact_cell_dataset.
+struct Relayout {
     partition_level: Option<i64>,
-    s3: &S3Params,
-) -> Result<Vec<Vec<Option<String>>>, E> {
+    row_group_size: Option<i64>,
+    page_index: Option<bool>,
+    target: Option<String>,
+}
+
+fn compact(path: &str, r: &Relayout, s3: &S3Params) -> Result<Vec<Vec<Option<String>>>, E> {
     let lease = sql::lease()?;
     let root = path.trim_end_matches('/').to_string();
+    let target = r.target.as_deref().map(|t| t.trim_end_matches('/').to_string());
+    if let Some(t) = &target {
+        if t == &root {
+            return Err("target is the dataset itself: leave target out to compact in place".into());
+        }
+        let used = |pattern: String| -> Result<bool, E> {
+            Ok(!sql::query_text_on(&lease, &format!("SELECT file FROM glob({}) LIMIT 1", lit(&pattern)))?.is_empty())
+        };
+        if used(join(t, "*"))? || used(join(t, "*/*"))? {
+            return Err(format!("target {t} already exists; compact into a new location").into());
+        }
+    }
     let src = dataset::open(&lease, &root)?;
     let manifest = src
         .manifest
@@ -840,13 +903,32 @@ fn compact(
         .get("value_fields")
         .cloned()
         .unwrap_or_else(|| json!([]));
+    // Into a new location: the source's metadata comes in `prev` (in place, `write` reads it).
+    let (mode, prev, embed_manifest, properties) = match &target {
+        None => ("overwrite", None, None, Default::default()),
+        Some(_) => {
+            let props = dataset::properties_of(&lease, &src, &info)?.as_object().cloned().unwrap_or_default();
+            let embed = match &src.layout {
+                dataset::Layout::Iceberg { metadata } => Some(
+                    dataset::metadata_json(&lease, metadata)?
+                        .pointer("/properties/geosquare.embed-manifest")
+                        .and_then(Json::as_str)
+                        != Some("false"),
+                ),
+                _ => None,
+            };
+            ("create", Some((manifest.clone(), info.clone())), embed, props)
+        }
+    };
     let o = Options {
         layout: layout.into(),
-        mode: "overwrite".into(),
+        mode: mode.into(),
         domain_code: text(manifest.get("domain_code")),
         level: None,
-        partition_level: partition_level.or_else(|| current_partition_level(&manifest)),
-        row_group_size: 8192,
+        partition_level: r.partition_level.or_else(|| current_partition_level(&manifest)),
+        row_group_size: r.row_group_size,
+        page_index: r.page_index,
+        write_page_index: false,
         value_semantics: "MEASUREMENT".into(),
         aggregation_rule: None,
         value_fields: Some(fields.to_string()),
@@ -875,6 +957,7 @@ fn compact(
             data_version: text(info.get("data_version")),
             source: object(manifest.get("source")),
             coverage: object(manifest.get("coverage")),
+            properties,
             ..Default::default()
         },
         // Keep NULLs: compaction must not change values. 'fill_nulls: true' wrote them as 0.
@@ -883,12 +966,13 @@ fn compact(
         space_aggregation: None,
         space_weight: None,
         value_semantics_given: false,
-        prev: None,
+        prev,
         manifest_version: None,
         version: "1.0".into(),
         gov: Default::default(),
-        compact_extent: false,
-        embed_manifest: None,
+        // A manifest 1.1 compact extent is written again (same cells), not dropped.
+        compact_extent: manifest.pointer("/extent/compact_set_path").is_some_and(Json::is_string),
+        embed_manifest,
         default_period: None,
         // Kept from the dataset by inherit_time.
         period_bounds: None,
@@ -902,7 +986,7 @@ fn compact(
     // period := 'all', vintage := 'all': a time cube is compacted whole, not only its latest
     // period or vintages.
     let query = format!("SELECT * FROM read_cell_dataset({}, period := 'all', vintage := 'all')", lit(&root));
-    write(&query, &root, &o)
+    write(&query, target.as_deref().unwrap_or(&root), &o)
 }
 
 /// Stage the query sorted by packed_id and run the identity checks.
@@ -1574,10 +1658,78 @@ fn parquet_options(o: &Options, manifest: Option<&Json>, extra: &str) -> String 
     let kv = manifest.map_or(String::new(), |m| {
         format!(", KV_METADATA {{{}: {}}}", lit(MANIFEST_KEY), lit(&m.to_string()))
     });
+    let pages = if o.write_page_index {
+        format!(", WRITE_PAGE_INDEX true, DATA_PAGE_SIZE_LIMIT {}", data_page_bytes())
+    } else {
+        String::new()
+    };
     format!(
-        "FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE {}{kv}{extra}",
-        o.row_group_size
+        "FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE {}{pages}{kv}{extra}",
+        o.row_group_size.unwrap_or(DEFAULT_ROW_GROUP_SIZE)
     )
+}
+
+/// Uncompressed bytes per data page of a dataset written with `page_index`
+/// (`GEOSQUARE_V2_DATA_PAGE_BYTES`, default DATA_PAGE_BYTES).
+fn data_page_bytes() -> i64 {
+    std::env::var("GEOSQUARE_V2_DATA_PAGE_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|v: &i64| *v > 0)
+        .unwrap_or(DATA_PAGE_BYTES)
+}
+
+/// Whether the DuckDB running the write can write the Parquet page index (2.0.1 and later; the
+/// same release reads it, `parquet_use_page_index`).
+fn page_index_supported(lease: &Lease) -> bool {
+    sql::query_text_on(lease, "SELECT 1 FROM duckdb_settings() WHERE name = 'parquet_use_page_index'")
+        .is_ok_and(|r| !r.is_empty())
+}
+
+/// The row group size, page index and (folders) partition level of a write: given values win,
+/// then what the dataset being appended to, overwritten or compacted stores, then for a dataset
+/// written before 0.4.0 the 0.3.0 defaults (8192 rows), then the defaults of a new dataset.
+fn resolve_layout(lease: &Lease, o: &mut Options) -> Result<(), E> {
+    let prev_info = o.prev.as_ref().map(|(_, i)| i);
+    let stored_rg = prev_info.and_then(|i| i.get("row_group_size")).and_then(Json::as_i64).filter(|v| *v > 0);
+    let existing = o.prev.is_some();
+    o.row_group_size = Some(
+        o.row_group_size
+            .or(stored_rg)
+            .unwrap_or(if existing { LEGACY_ROW_GROUP_SIZE } else { DEFAULT_ROW_GROUP_SIZE }),
+    );
+    let given = o.page_index;
+    let stored_pi = prev_info.and_then(|i| i.get("page_index")).and_then(Json::as_bool);
+    o.page_index = Some(given.or(stored_pi).unwrap_or(false));
+    o.write_page_index = o.page_index == Some(true) && page_index_supported(lease);
+    if given == Some(true) && !o.write_page_index {
+        return Err("page_index := true needs DuckDB 2.0.1 or later (WRITE_PAGE_INDEX)".into());
+    }
+    if o.layout == "partitioned" && o.partition_level.is_none() {
+        o.partition_level = o.prev.as_ref().and_then(|(m, _)| current_partition_level(m));
+    }
+    Ok(())
+}
+
+/// Record the row group size and page index of a write in its dataset_info, so appends, upserts
+/// and compaction keep them.
+fn layout_info(info: &mut Json, o: &Options) {
+    if !info.is_object() {
+        return;
+    }
+    info["row_group_size"] = json!(o.row_group_size.unwrap_or(DEFAULT_ROW_GROUP_SIZE));
+    if o.page_index == Some(true) {
+        info["page_index"] = json!(true);
+    } else if let Some(m) = info.as_object_mut() {
+        m.remove("page_index");
+    }
+}
+
+fn check_layout_params(row_group_size: Option<i64>) -> Result<(), E> {
+    if row_group_size.is_some_and(|v| v < 1) {
+        return Err("row_group_size must be positive".into());
+    }
+    Ok(())
 }
 
 /// Free `gsq.*` table properties given to a write or update (null removes one).
@@ -1596,6 +1748,7 @@ fn set_properties(props: &mut serde_json::Map<String, Json>, e: &crate::metadata
 fn folder_info(o: &Options, m: &Json) -> Json {
     let mut info = crate::metadata::info(o.prev.as_ref().map(|(_, i)| i), m, &o.extra);
     crate::metadata::info_properties(&mut info, &o.extra);
+    layout_info(&mut info, o);
     info
 }
 
@@ -1662,7 +1815,8 @@ fn write(query: &str, path: &str, o: &Options) -> Result<Vec<Vec<Option<String>>
         let store = Storage::for_path(&lease, &root, &o.s3)?;
         // Metadata of the dataset being appended to or overwritten, kept by default.
         let mut o = o.clone();
-        if o.mode != "create" {
+        // A compaction into another location brings the source's metadata in `prev`.
+        if o.mode != "create" && o.prev.is_none() {
             if let Ok(src) = dataset::open(&lease, &root) {
                 if let Some(m) = src.manifest.clone() {
                     let info = dataset::dataset_info(&lease, &src).unwrap_or(Json::Null);
@@ -1672,6 +1826,7 @@ fn write(query: &str, path: &str, o: &Options) -> Result<Vec<Vec<Option<String>>
         }
         o.version = resolve_version(&o, &root)?;
         inherit_time(&mut o)?;
+        resolve_layout(&lease, &mut o)?;
         let o = &o;
         // Stage (read the whole input) before clearing the target: the input may read the
         // dataset being overwritten (update / delete by rewriting it).
@@ -1755,7 +1910,8 @@ fn inherit_time_type(o: &mut Options) -> Result<(), E> {
         return Ok(());
     };
     let prev_time = prev.get("dataset_type").and_then(Json::as_str) == Some("cell_time_values");
-    let replace = o.mode == "overwrite";
+    // Compaction (in place, or into a new location with mode 'create') rewrites the same rows.
+    let replace = o.mode == "overwrite" || o.keep_ingested;
     match (&mut o.time, prev_time) {
         (None, true) => {
             let grain = Grain::new(
@@ -2105,7 +2261,7 @@ fn write_flat_time(
 }
 
 fn partition_level(st: &Staged, o: &Options) -> Result<u8, E> {
-    let l = o.partition_level.unwrap_or(5);
+    let l = o.partition_level.unwrap_or(default_partition_level(st.level) as i64);
     let l = level_u8(l as i32)?;
     if l == 0 || l > st.level {
         return Err(format!(
@@ -2964,8 +3120,11 @@ fn write_iceberg(
             ))
         })
         .and_then(Json::as_str)
-        .and_then(|t| serde_json::from_str(t).ok());
-    let table_info = crate::metadata::info(prev_info.as_ref(), &cell_manifest, &o.extra);
+        .and_then(|t| serde_json::from_str(t).ok())
+        // A new table compacted from another location takes the source's dataset_info.
+        .or_else(|| prev.is_none().then(|| o.prev.as_ref().map(|(_, i)| i.clone())).flatten().filter(Json::is_object));
+    let mut table_info = crate::metadata::info(prev_info.as_ref(), &cell_manifest, &o.extra);
+    layout_info(&mut table_info, o);
     let mut schema = iceberg::schema_json(&fields, schema_id);
     crate::metadata::schema_docs(&mut schema, &table_info);
     let mut spec = iceberg::spec_json(pk_id, width);
@@ -3771,5 +3930,17 @@ fn update_metadata(
                 Some(n.to_string()),
             ]])
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_partition_level;
+
+    #[test]
+    fn partition_rule() {
+        // level 12 (50 m) -> 5 (100 km): 2000 x 2000 cells per partition
+        let got: Vec<u8> = (1..=14).map(default_partition_level).collect();
+        assert_eq!(got, vec![1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 5, 5, 7, 7]);
     }
 }
