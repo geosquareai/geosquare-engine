@@ -128,6 +128,20 @@ impl Table {
         Ok(Some(out))
     }
 
+    /// Every live data file of the snapshot with its bounds and size, or None when a manifest
+    /// needs iceberg_scan.
+    pub fn data_files(&self, lease: &Lease) -> Result<Option<Vec<DataFile>>, E> {
+        let mut out = Vec::new();
+        let all: Vec<&Manifest> = self.manifests.iter().collect();
+        for files in manifests_files(lease, self, &all)? {
+            let Some(files) = files else {
+                return Ok(None);
+            };
+            out.extend(files.iter().cloned());
+        }
+        Ok(Some(out))
+    }
+
     /// Every live data file of the snapshot, or None when a manifest needs iceberg_scan.
     pub fn all_files(
         &self,

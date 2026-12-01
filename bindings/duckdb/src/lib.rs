@@ -434,6 +434,7 @@ unsafe fn register_dataset_functions(
                 ("row_group_size", Int),
                 ("page_index", Bool),
                 ("target", Text),
+                ("block_mb", Int),
             ];
             cp.extend(s3_named());
             sql::register(

@@ -4,9 +4,10 @@ index and the packed_id ranges a read filters on.
 
     python tests/test_layout.py build/linux_amd64/geosquare_v2.duckdb_extension [<older build>]
 
-1. A new level-12 dataset: partition level 5 (100 km), 131,072 rows per row group, recorded in
-   dataset_info.row_group_size; other levels follow the rule (9 -> 3); explicit options still
-   give any layout (p7 r8192).
+1. A new dataset written without layout options: partition level 5 (100 km) for every level
+   finer than 5 (level 5 and coarser: one level coarser than the dataset), 131,072 rows per row
+   group, recorded in dataset_info.row_group_size; static tables and time cubes with vintages;
+   explicit options still give any layout (p7 r8192), and a level-7 table keeps level 7.
 2. Appends, upserts and compaction keep the stored row group size; a dataset written without the
    key (an older build) keeps 8192; given options re-layout and are stored.
 3. compact_cell_dataset(..., target := ...) writes a copy at another layout with the same rows,
@@ -74,10 +75,31 @@ for layout in ("partitioned", "flat"):
 q = f"{d}/km1"
 c.execute("SELECT * FROM write_cell_dataset(?, ?, layout := 'iceberg', rollup_level := 9, value_semantics := 'COUNT')",
           [f"SELECT packed_id, people FROM ({SRC})", q]).fetchall()
-assert one("SELECT level FROM cell_dataset_info(?)", q)[0] == 9 and len(glob.glob(f"{q}/data/*/*.parquet")) == 1
+assert one("SELECT level FROM cell_dataset_info(?)", q)[0] == 9 and parts(q)[-1] == "iceberg:truncate(32768,packed_id)", parts(q)  # level 5
+assert info(q)["row_group_size"] == 131072
+# level 5 and coarser: one level coarser than the dataset (level 5 -> 4)
+q5 = f"{d}/km100"
+c.execute("SELECT * FROM write_cell_dataset(?, ?, layout := 'partitioned', rollup_level := 5, value_semantics := 'COUNT')",
+          [f"SELECT packed_id, people FROM ({SRC})", q5]).fetchall()
+assert parts(q5)[-1] == "gid_prefix:4", parts(q5)
+# a time cube with vintages, written without layout options: level 5, 131,072 rows
+tc = f"{d}/new_cube"
+c.execute("SELECT * FROM write_cell_dataset(?, ?, layout := 'iceberg', period_type := 'year', vintages := true, vintage_date := '2026-01-01', value_semantics := 'COUNT')",
+          [f"SELECT packed_id, '2025' AS period, people FROM ({SRC})", tc]).fetchall()
+assert "iceberg:truncate(16777216,packed_id)" in parts(tc), parts(tc)
+assert info(tc)["row_group_size"] == 131072
 p7 = f"{d}/p7"
 c.execute(f"SELECT * FROM write_cell_dataset(?, ?, layout := 'iceberg', partition_level := 7, row_group_size := 8192, value_semantics := '{SEM}')", [SRC, p7]).fetchall()
 assert parts(p7)[-1] == "iceberg:truncate(131072,packed_id)" and info(p7)["row_group_size"] == 8192 and max_rg(p7) <= 8192
+# an existing level-7 table keeps level 7 and 8192 rows on append, upsert and compaction
+p7a = f"{d}/p7a"
+c.execute(f"SELECT * FROM write_cell_dataset(?, ?, layout := 'iceberg', partition_level := 7, row_group_size := 8192, value_semantics := '{SEM}')",
+          [f"SELECT * FROM ({SRC}) WHERE (packed_id // 64) % 2 = 0", p7a]).fetchall()
+c.execute("SELECT * FROM write_cell_dataset(?, ?, layout := 'iceberg', mode := 'append')", [f"SELECT * FROM ({SRC}) WHERE (packed_id // 64) % 2 = 1", p7a]).fetchall()
+c.execute("SELECT * FROM write_cell_dataset(?, ?, layout := 'iceberg', mode := 'upsert')", [f"SELECT packed_id, 1.0 AS people, 2.0 AS score FROM ({SRC}) LIMIT 5", p7a]).fetchall()
+c.execute("SELECT * FROM compact_cell_dataset(?)", [p7a]).fetchall()
+assert parts(p7a)[-1] == "iceberg:truncate(131072,packed_id)" and info(p7a)["row_group_size"] == 8192, (parts(p7a), info(p7a))
+assert one("SELECT count(*) FROM read_cell_dataset(?)", p7a)[0] == n
 fails("SELECT * FROM write_cell_dataset('SELECT 1 AS packed_id', '/nowhere', row_group_size := 0)", "row_group_size must be positive")
 
 # 2. appends keep the stored layout; compaction keeps it unless given
@@ -134,6 +156,23 @@ for k, (pl, rg) in {"to_p5": (5, 131072), "to_p6": (6, 32768)}.items():
     r1 = rows("SELECT gid, people, round(score, 9) FROM read_cell_dataset(?, rollup_level := 9) ORDER BY 1", src)
     assert r1 == rows("SELECT gid, people, round(score, 9) FROM read_cell_dataset(?, rollup_level := 9) ORDER BY 1", t) and r1
     assert parts(t)[-1] == f"iceberg:truncate({ {5: 16777216, 6: 4194304}[pl] },packed_id)", parts(t)
+# in blocks (tables larger than memory): same rows and metadata, one file per partition
+BIG = "POLYGON ((106.60 -6.40, 106.95 -6.40, 106.95 -6.05, 106.60 -6.05, 106.60 -6.40))"
+bsrc, blk = f"{d}/big_src", f"{d}/big_blocks"
+c.execute(f"""SELECT * FROM write_cell_dataset(?, ?, layout := 'iceberg', partition_level := 7, row_group_size := 8192,
+  value_semantics := '{SEM}', space_aggregation := '{{"score": "weighted_mean"}}', space_weight := '{{"score": "people"}}',
+  owner := 'team', properties := '{{"gsq.card_version": "3"}}')""",
+          [f"SELECT packed_id, (packed_id % 97)::DOUBLE AS people, random() AS score FROM polygon_to_cells('ID', '{BIG}', 12, max_candidate_limit := 1000000)", bsrc]).fetchall()
+c.execute("SELECT * FROM compact_cell_dataset(?, target := ?, block_mb := 1)", [bsrc, blk]).fetchall()
+c.execute("LOAD iceberg")
+nblocks = one(f"SELECT count(*) FROM iceberg_snapshots('{blk}')")[0]
+assert nblocks > 1, nblocks
+assert one(f"SELECT {cols} FROM cell_dataset_info(?)", blk) == one(f"SELECT {cols} FROM cell_dataset_info(?)", bsrc)
+assert info(blk)["columns"] == info(bsrc)["columns"] and info(blk)["row_group_size"] == 8192 and info(blk)["governance"] == {"owner": "team"}
+q = "SELECT count(*), sum(people), sum(score), min(packed_id), max(packed_id) FROM read_cell_dataset(?)"
+assert one(q, blk) == one(q, bsrc)
+assert len(glob.glob(f"{blk}/data/*/*.parquet")) == one("SELECT count(DISTINCT left(gid, 7)) FROM read_cell_dataset(?)", bsrc)[0]
+fails("SELECT * FROM compact_cell_dataset(?, block_mb := 1)", "block_mb is for compacting an Iceberg table into a target", (src,))
 fails("SELECT * FROM compact_cell_dataset(?, target := ?)", "already exists", (src, f"{d}/to_p5"))
 fails("SELECT * FROM compact_cell_dataset(?, target := ?)", "target is the dataset itself", (src, src))
 # folders too
@@ -144,13 +183,19 @@ assert parts(ft)[-1] == "gid_prefix:5" and info(ft)["columns"]["score"]["space_a
 # a time cube with period bounds, vintages and a default period
 cube, cube2 = f"{d}/cube", f"{d}/cube2"
 CUBE = f"""SELECT packed_id, p.period, (packed_id % 11)::DOUBLE + p.i AS rain, DATE '2026-02-01' AS vintage_date
-FROM polygon_to_cells('ID', '{A}', 12), (VALUES ('2025-01', 0), ('2025-02', 1), ('2025-03', 2)) p(period, i)"""
+FROM polygon_to_cells('ID', 'POLYGON ((106.60 -6.40, 106.95 -6.40, 106.95 -6.05, 106.60 -6.05, 106.60 -6.40))', 12, max_candidate_limit := 1000000),
+  (VALUES ('2025-01', 0), ('2025-02', 1), ('2025-03', 2)) p(period, i)"""
 c.execute(f"SELECT * FROM write_cell_dataset(?, ?, layout := 'iceberg', partition_level := 7, period_type := 'month', value_semantics := 'MEASUREMENT', time_aggregation := 'sum', period_bounds := true, vintages := true, default_period := '2025-02')", [CUBE, cube]).fetchall()
 c.execute("SELECT * FROM compact_cell_dataset(?, target := ?, partition_level := 5)", [cube, cube2]).fetchall()
 k = "period_type, period_start, period_end, default_period, period_bounds, vintages_kept"
 assert one(f"SELECT {k} FROM cell_dataset_info(?)", cube) == one(f"SELECT {k} FROM cell_dataset_info(?)", cube2), one(f"SELECT {k} FROM cell_dataset_info(?)", cube2)
-q = "SELECT count(*), sum(rain), min(period), max(ingested_at) FROM read_cell_dataset(?, period := 'all', vintage := 'all')"
+q = "SELECT count(*), sum(rain), min(period), max(ingested_at), count(*) FILTER (WHERE is_revision) FROM read_cell_dataset(?, period := 'all', vintage := 'all')"
 assert one(q, cube) == one(q, cube2)
+cube3 = f"{d}/cube_blocks"
+c.execute("SELECT * FROM compact_cell_dataset(?, target := ?, block_mb := 1)", [cube, cube3]).fetchall()
+assert one(f"SELECT {k} FROM cell_dataset_info(?)", cube) == one(f"SELECT {k} FROM cell_dataset_info(?)", cube3)
+assert one(q, cube) == one(q, cube3)
+assert one(f"SELECT count(*) FROM iceberg_snapshots('{cube3}')")[0] > 1
 assert one("SELECT DISTINCT period FROM read_cell_dataset(?)", cube2)[0] == "2025-02"
 
 # 4. page index (opt-in, DuckDB 2.0.1+)

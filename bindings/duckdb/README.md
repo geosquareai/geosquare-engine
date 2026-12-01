@@ -255,8 +255,9 @@ SELECT * FROM query_cell_dataset('s3://bucket/population', bbox := [106.8, -6.3,
 ```
 
 `write_cell_dataset(query, path, ...)` options: `layout`, `mode := 'create' | 'overwrite' |
-'append'` (append is Iceberg only), `domain_code`, `level`, `partition_level` (default 5),
-`row_group_size` (default 8192), `identity := 'query' | 'compact'`, `value_semantics`,
+'append'` (append is Iceberg only), `domain_code`, `level`, `partition_level` (new dataset: 5,
+100 km; datasets of level 5 or coarser: `level - 1`; an existing dataset keeps its own), `row_group_size` (new dataset: 131,072; an existing dataset keeps its
+stored value, 8192 if written before 0.4.0), `page_index` (default false; DuckDB 2.0.1+), `identity := 'query' | 'compact'`, `value_semantics`,
 `aggregation_rule`, `value_fields` / `coverage` / `source` (JSON text overriding those
 manifest sections) and `notes`. `value_semantics` / `aggregation_rule` take one word for all
 numeric columns or a JSON object per column, e.g. `'{"population": "COUNT", "score":
@@ -354,8 +355,10 @@ an Iceberg table's columns without rewriting data. `list_cell_datasets(prefix)`,
 `read_raster(path, bbox := [...])` streams the pixels of a GeoTIFF/COG (local or S3, range reads)
 for raster-to-cell conversion in SQL. Only pixel centres inside `bbox` are returned.
 
-`compact_cell_dataset(path, partition_level := <current>)` rewrites a dataset with one file per
-partition and keeps its metadata.
+`compact_cell_dataset(path, partition_level := <current>, row_group_size := <current>,
+page_index := <current>, target := NULL, block_mb := NULL)` rewrites a dataset with one file per
+partition and keeps its metadata; given layout options re-lay it out, `target` writes the copy to
+a new location, `block_mb` writes that copy in blocks of partitions (tables larger than memory) (see [docs/write-guide.md](docs/write-guide.md#compact-a-dataset-change-its-layout)).
 
 `expire_snapshots(path, retain_last := 2, older_than := NULL, orphan_age_hours := 24, dry_run := false)`
 drops old Iceberg snapshots and deletes the files only they used (see
@@ -407,6 +410,73 @@ area touches, and for Iceberg only the data files of the area's partitions (see 
 Newest Iceberg metadata: `metadata/version-hint.text` when present, else the three
 highest-numbered `*.metadata.json` files ranked by `last-updated-ms`. Writes update the
 version hint, so `iceberg_scan('<table dir>')` also sees the newest snapshot.
+
+## 0.4.0: storage layout
+
+New tables get the "p5r128k" layout: partition level 5 (100 km; a level-12 table has one or two
+files per 100 km) with 131,072 rows per row group, for every dataset type (static tables, time
+cubes, cubes with vintages, roll-ups). Existing tables keep theirs (the 0.3.0 production tables
+were written with explicit `partition_level := 7, row_group_size := 8192`).
+
+| | 0.3.0 | 0.4.0 |
+|---|---|---|
+| partition level of a new table | 5 (refused for tables of level 4 and coarser) | 5 (100 km); tables of level 5 or coarser: `level - 1` (level 1: 1) |
+| row group size of a new table | 8192 | 131,072 |
+| append / upsert / overwrite / compaction of an existing table | partition level kept (Iceberg), row group 8192 unless passed on every call | partition level and row group size kept (stored in `dataset_info.row_group_size`; 8192 for tables written before 0.4.0) |
+| re-layout | `mode := 'overwrite'` with new options (metadata passed again) | `compact_cell_dataset(path, partition_level := ..., row_group_size := ..., page_index := ..., target := ..., block_mb := ...)`: in place or into a new location (in blocks for large Iceberg tables), all metadata kept |
+| page index | not written | opt-in `page_index := true` (DuckDB 2.0.1+), stored with the table |
+| read filter on `packed_id` | one min..max range | up to 32 ranges split at the largest gaps (`GEOSQUARE_V2_KEY_RANGES`, 1 = old behaviour) |
+
+Explicit options still write any layout (`partition_level := 7, row_group_size := 8192` is the
+0.3.0 "p7" layout). Details: [docs/write-guide.md](docs/write-guide.md#storage-layout-partition-level-row-group-size-page-index).
+
+Compatibility: files are plain Parquet in either case. A table 0.4.0 writes with default options
+is read by 0.3.0 (and DuckDB 1.4 to 2.0) with the same rows (`tests/test_compat_published.py`:
+90 existing calls identical against the published 0.3.0; `tests/test_layout.py` reads 0.4.0
+tables, including a page-index table, with the 0.3.0 build). 0.3.0 ignores
+`dataset_info.row_group_size`: its appends to a 0.4.0 table write 8192-row groups (readable,
+only the layout differs) and keep the key. Page-index files are read by every DuckDB version;
+only 2.0.1 and later use the index.
+
+Read cost on DuckDB 2.0.1, Jakarta test tables (two 100 km cells of the production
+`people_yearly`, `demography_yearly`, `poi_access_monthly` and `hazard`, written from production
+rows), bytes and requests from DuckDB's HTTP log of a cold run against a local S3 server
+(they matched the in-region benchmark's numbers for p7 and p5r128k to the KB):
+
+| query | p7, 0.3.0 | p5r128k, 0.3.0 | p5r128k, 0.4.0 | p5r128k + `page_index`, 0.4.0 |
+|---|---|---|---|---|
+| 1 km², 1 column, `people_yearly` | 0.52 MB, 19 req | 0.96 MB, 16 | 0.96 MB, 16 | 0.85 MB, 19 |
+| 1 km², 1 column, `hazard` | 0.61 MB, 12 | 0.47 MB, 14 | 0.47 MB, 14 | 0.17 MB, 15 |
+| 25 km², all columns, `hazard` | 1.22 MB, 15 | 3.40 MB, 14 | 3.40 MB, 14 | 0.86 MB, 26 |
+| insight 1 km² (3 wide tables, 399 columns) | 7.24 MB, 43 | 26.85 MB, 56 | 26.85 MB, 56 | 18.88 MB, 380 |
+| roll-up 20 km, `hazard` | 4.20 MB, 38 | 12.70 MB, 24 | 8.73 MB, 22 | 4.03 MB, 53 |
+| roll-up 60 km, `hazard` | 25.89 MB, 158 | 45.63 MB, 44 | 36.00 MB, 38 | 24.76 MB, 152 |
+| roll-up 60 km, `people_yearly` 30 columns | 37.82 MB, 326 | 20.09 MB, 47 | 18.98 MB, 45 | 17.86 MB, 88 |
+| 50,000 v1 gids, 3 tables | 82.52 MB, 644 | 84.56 MB, 139 | 72.52 MB, 127 | 65.76 MB, 216 |
+| one cube period, 20 km, `demography_yearly` | 5.74 MB, 38 | 8.17 MB, 28 | 8.17 MB, 28 | 6.37 MB, 80 |
+
+What this means for a new table:
+
+- The range filter (on by default) helps every area that spans two partitions or several
+  blocks of one; 8, 32 and 128 ranges read the same bytes on these queries.
+- `page_index := true` brings the dense narrow `hazard` table back to p7 bytes for small areas
+  and roll-ups, but DuckDB 2.0.1 fetches the pages it needs one request each. On wide tables
+  (the 230-column insight read: 380 requests) it costs far more requests than it saves bytes,
+  so never there. On `hazard`, from a laptop to S3 ap-southeast-3 (bandwidth about 3 to 5 MB/s,
+  high latency; median of 3 cold runs) it was not faster: 1 km² 2.55 s vs 2.56 s, 20 km roll-up
+  4.40 s vs 4.99 s, 60 km roll-up 8.84 s vs 13.22 s. It stays opt-in and off; measure in-region
+  before turning it on for a narrow table.
+- Laptop timings of the range filter (same setting): 60 km `hazard` roll-up 13.26 s -> 8.84 s,
+  20 km 5.93 s -> 4.40 s, 60 km `people_yearly` 15.53 s -> 13.74 s; other queries unchanged
+  within noise. In-region times were not measured for 0.4.0.
+- The wide-table insight read stays the weak point of p5r128k: a 1 km² read still fetches one
+  131,072-row column chunk per column. A smaller row group for wide tables (`row_group_size :=
+  32768`, stored per table) cut it to 16.11 MB but makes footers about 3.5 times larger (people:
+  451 KB to 1,568 KB, poi: 337 KB to 1,208 KB), doubling 1 km² single-column reads (0.96 to 1.96
+  MB) and doubling requests of a 60 km roll-up; not the default.
+- Tried and not kept: DuckDB's `parquet_metadata_cache` (warm 1 km² and insight reads unchanged
+  within noise), smaller data pages (16 KB: fewer bytes than 64 KB but more requests on every
+  query).
 
 ## 0.3.0: data-lake additions
 
@@ -477,9 +547,10 @@ tests/wasm/run.sh                                       # DuckDB-Wasm in headles
 tests/run_versions.sh                                   # spec 2.0 vectors on DuckDB 1.4.0 ... 2.0.0
 TESTS="tests/test_vectors.py tests/test_datasets.py tests/test_iceberg_planned.py tests/test_fill_nulls.py tests/test_docs_examples.py tests/test_multi_db.py tests/test_detect.py tests/test_serving.py" tests/run_versions.sh
 make test_versions                                      # every suite of the list, including the 0.3.0 tests:
-# test_period_types, test_period_bounds, test_vintages, test_snapshot_tags, test_governance
+# test_period_types, test_period_bounds, test_vintages, test_snapshot_tags, test_governance, test_layout (0.4.0)
 # against another build (e.g. the published one for the same DuckDB version): existing calls give the same rows
 python tests/test_compat_published.py build/linux_amd64/geosquare_v2.duckdb_extension <other>/geosquare_v2.duckdb_extension
+python tests/test_layout.py build/linux_amd64/geosquare_v2.duckdb_extension <other>/geosquare_v2.duckdb_extension   # layout, with reads by the other build
 python tests/test_metadata.py build/linux_amd64/geosquare_v2.duckdb_extension   # needs pyiceberg, geosquare_v2
 python tests/test_iceberg_metrics.py build/linux_amd64/geosquare_v2.duckdb_extension   # needs pyiceberg
 python tests/test_iceberg_engines.py build/linux_amd64/geosquare_v2.duckdb_extension   # needs pyiceberg[pyarrow]
@@ -519,6 +590,18 @@ Beberapa nama fungsi berbeda dari binding Python/Wasm karena bentrok dengan Duck
 `decode` → `gid_to_canonical`, `unpack` → `packed_to_gid` / `unpack_int64`, `version` → `geosquare_engine_version`);
 daftarnya di bagian "Names compared with the Python and Wasm bindings".
 Batasan dan cara uji ada di bagian Limits dan Tests di atas.
+
+### 0.4.0
+
+Tabel baru memakai layout "p5r128k": level partisi 5 (100 km; untuk dataset level 5 atau lebih
+kasar: `level - 1`) dan 131.072 baris per row group. Tabel lama
+mempertahankan layoutnya saat append, upsert, overwrite dan compaction (ukuran row group disimpan
+di `dataset_info.row_group_size`; 8192 untuk tabel dari sebelum 0.4.0). Ubah layout dengan
+`compact_cell_dataset(path, partition_level := ..., row_group_size := ..., target := ...)`: di
+tempat atau ke lokasi baru, semua metadata (termasuk aturan roll-up tersimpan) ikut.
+`page_index := true` (DuckDB 2.0.1+) untuk tabel sempit seperti `hazard`. Pembacaan memfilter
+`packed_id` dengan sampai 32 rentang. Build 0.3.0 membaca tabel 0.4.0 dengan baris yang sama.
+Lihat bagian "0.4.0" di atas.
 
 ### 0.3.0
 

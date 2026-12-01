@@ -632,19 +632,19 @@ const LEGACY_ROW_GROUP_SIZE: i64 = 8192;
 /// Uncompressed bytes per data page when the page index is written (DuckDB's default puts a
 /// whole column chunk in one page, so the index could skip nothing).
 const DATA_PAGE_BYTES: i64 = 64 * 1024;
-/// Most cells along one side of a default partition: 2000 x 2000 level-12 cells (50 m) in a
-/// level-5 (100 km) partition.
-const PARTITION_SIDE: u64 = 2000;
+/// Partition level of a new dataset written without `partition_level` ("p5r128k", 2026-12).
+pub const DEFAULT_PARTITION_LEVEL: u8 = 5;
 
-/// Partition level of a new level-`level` dataset written without `partition_level`: the
-/// coarsest level whose cells hold at most 2000 x 2000 dataset cells. Levels alternate 5x5 and
-/// 2x2 subdivisions, so that is `level - 7` for even levels (12 -> 5, 100 km; 10 -> 3) and
-/// `level - 6` for odd levels (11 -> 5; 9 -> 3, 1000 km), at least 1.
+/// Partition level of a new level-`level` dataset written without `partition_level`: 5 (100 km
+/// cells), or for datasets of level 5 and coarser one level coarser than the dataset (`level -
+/// 1`), so a partition always holds more than one cell; a level-1 dataset (nothing is coarser)
+/// is partitioned at level 1.
 pub fn default_partition_level(level: u8) -> u8 {
-    let side = |l: u8| codec::side_cell_count(l).unwrap_or(1);
-    (1..=level.max(1))
-        .find(|p| side(level) / side(*p).max(1) <= PARTITION_SIDE)
-        .unwrap_or(level.max(1))
+    if level > DEFAULT_PARTITION_LEVEL {
+        DEFAULT_PARTITION_LEVEL
+    } else {
+        level.saturating_sub(1).max(1)
+    }
 }
 
 /// Iceberg truncate width for partitioning level-`level` packed ids at `partition_level`.
@@ -815,6 +815,7 @@ pub fn plan_compact(p: &Params) -> Result<Plan, E> {
         row_group_size: p.int("row_group_size"),
         page_index: p.int("page_index").map(|v| v != 0),
         target: p.text("target"),
+        block_mb: p.int("block_mb"),
     };
     check_layout_params(layout.row_group_size)?;
     let s3 = s3_params(p);
@@ -858,6 +859,8 @@ struct Relayout {
     row_group_size: Option<i64>,
     page_index: Option<bool>,
     target: Option<String>,
+    /// With `target` (Iceberg): write in blocks of about this many MB of source files.
+    block_mb: Option<i64>,
 }
 
 fn compact(path: &str, r: &Relayout, s3: &S3Params) -> Result<Vec<Vec<Option<String>>>, E> {
@@ -986,7 +989,104 @@ fn compact(path: &str, r: &Relayout, s3: &S3Params) -> Result<Vec<Vec<Option<Str
     // period := 'all', vintage := 'all': a time cube is compacted whole, not only its latest
     // period or vintages.
     let query = format!("SELECT * FROM read_cell_dataset({}, period := 'all', vintage := 'all')", lit(&root));
-    write(&query, target.as_deref().unwrap_or(&root), &o)
+    match (&target, r.block_mb, &src.layout) {
+        (Some(t), Some(mb), dataset::Layout::Iceberg { metadata }) => {
+            let level = manifest.get("level").and_then(Json::as_i64).ok_or("the manifest has no level")? as u8;
+            let pl = o.partition_level.map_or(Ok(default_partition_level(level)), |l| level_u8(l as i32))?;
+            compact_blocks(&lease, &root, metadata, t, &o, truncate_width(level, pl), mb)
+        }
+        (_, Some(_), _) => Err("block_mb is for compacting an Iceberg table into a target".into()),
+        _ => write(&query, target.as_deref().unwrap_or(&root), &o),
+    }
+}
+
+/// Compaction of an Iceberg table into `target` in blocks of whole target partitions (about
+/// `block_mb` MB of source files each): the first block creates the table with the source's
+/// metadata, the others append to it, so a table larger than memory can be re-laid out. Every
+/// target partition is written by one block (one file per partition); the target gets one
+/// snapshot per block.
+fn compact_blocks(
+    lease: &Lease,
+    root: &str,
+    metadata: &str,
+    target: &str,
+    o: &Options,
+    width: i64,
+    block_mb: i64,
+) -> Result<Vec<Vec<Option<String>>>, E> {
+    if block_mb < 1 {
+        return Err("block_mb must be positive".into());
+    }
+    let meta = dataset::metadata_json(lease, metadata)?;
+    let table = crate::icefast::load(lease, root, metadata, &meta)?
+        .ok_or("this table cannot be planned by file (no packed_id partitions): compact it without block_mb")?;
+    let mut files = table
+        .data_files(lease)?
+        .ok_or("the table has delete files: compact it without block_mb")?;
+    if files.iter().any(|f| f.bounds.is_none()) {
+        return Err("some data files have no packed_id bounds: compact without block_mb".into());
+    }
+    files.sort_by_key(|f| f.bounds.map(|b| b.0));
+    // Units: disjoint ranges of target partitions with the files that touch them.
+    let part = |v: i64| v - v.rem_euclid(width);
+    let mut units: Vec<(i64, i64, Vec<String>, i64)> = Vec::new();
+    for f in &files {
+        let (lo, hi) = f.bounds.unwrap_or_default();
+        let (a, b) = (part(lo), part(hi));
+        match units.last_mut() {
+            Some(u) if a <= u.1 => {
+                u.1 = u.1.max(b);
+                u.2.push(f.path.clone());
+                u.3 += f.size.unwrap_or(0);
+            }
+            _ => units.push((a, b, vec![f.path.clone()], f.size.unwrap_or(0))),
+        }
+    }
+    let limit = block_mb.saturating_mul(1_000_000);
+    let mut blocks: Vec<(i64, i64, Vec<String>)> = Vec::new();
+    let mut acc = 0i64;
+    for (a, b, fs, size) in units {
+        match blocks.last_mut() {
+            Some(bl) if acc < limit => {
+                bl.1 = b;
+                bl.2.extend(fs);
+                acc += size;
+            }
+            _ => {
+                blocks.push((a, b, fs));
+                acc = size;
+            }
+        }
+    }
+    if blocks.is_empty() {
+        let query = format!("SELECT * FROM read_cell_dataset({}, period := 'all', vintage := 'all')", lit(root));
+        return write(&query, target, o);
+    }
+    let (mut files_written, mut rows_written, mut last) = (0i64, 0i64, None);
+    for (i, (a, b, fs)) in blocks.iter().enumerate() {
+        let mut ob = o.clone();
+        if i > 0 {
+            ob.mode = "append".into();
+            ob.prev = None;
+        }
+        let query = format!(
+            "SELECT * FROM {} WHERE packed_id BETWEEN {a} AND {}",
+            table.scan(fs),
+            b + width - 1
+        );
+        let r = write(&query, target, &ob)?;
+        if let Some(row) = r.into_iter().next() {
+            files_written += row.get(2).cloned().flatten().and_then(|v| v.parse().ok()).unwrap_or(0);
+            rows_written += row.get(3).cloned().flatten().and_then(|v| v.parse().ok()).unwrap_or(0);
+            last = row.get(1).cloned().flatten();
+        }
+    }
+    Ok(vec![vec![
+        Some("iceberg".into()),
+        last,
+        Some(files_written.to_string()),
+        Some(rows_written.to_string()),
+    ]])
 }
 
 /// Stage the query sorted by packed_id and run the identity checks.
@@ -3939,8 +4039,8 @@ mod tests {
 
     #[test]
     fn partition_rule() {
-        // level 12 (50 m) -> 5 (100 km): 2000 x 2000 cells per partition
+        // 5 (100 km) for every dataset finer than level 5; one level coarser for the others
         let got: Vec<u8> = (1..=14).map(default_partition_level).collect();
-        assert_eq!(got, vec![1, 1, 1, 1, 1, 1, 1, 1, 3, 3, 5, 5, 7, 7]);
+        assert_eq!(got, vec![1, 1, 2, 3, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5]);
     }
 }

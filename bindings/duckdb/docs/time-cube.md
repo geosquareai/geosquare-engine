@@ -74,12 +74,12 @@ SELECT * FROM write_cell_dataset('SELECT * FROM rain', '/data/rain_flat',
   time_aggregation := 'mean');
 
 SELECT * FROM write_cell_dataset('SELECT * FROM rain', '/data/rain_part',
-  layout := 'partitioned', partition_level := 7, period_type := 'day',
+  layout := 'partitioned', period_type := 'day',
   value_semantics := '{"rain_mm": "MEASUREMENT", "storms": "COUNT"}',
   time_aggregation := 'mean');
 
 SELECT * FROM write_cell_dataset('SELECT * FROM rain', '/data/rain_ice',
-  layout := 'iceberg', partition_level := 7, period_type := 'day',
+  layout := 'iceberg', period_type := 'day',
   value_semantics := '{"rain_mm": "MEASUREMENT", "storms": "COUNT"}',
   time_aggregation := 'mean');
 ```
@@ -302,7 +302,7 @@ returns the bounds of the rolled-up period (`'all'`: the span of the periods rea
 
 ```sql
 SELECT * FROM write_cell_dataset('SELECT * FROM rain', '/data/rain_bounds',
-  layout := 'iceberg', partition_level := 7, period_type := 'day',
+  layout := 'iceberg', period_type := 'day',
   value_semantics := '{"rain_mm": "MEASUREMENT", "storms": "COUNT"}',
   time_aggregation := 'sum', period_bounds := true);
 
@@ -357,7 +357,7 @@ FROM polygon_to_cells('ID',
 WHERE m <= r;
 
 SELECT * FROM write_cell_dataset($$SELECT * FROM releases WHERE vintage_date < DATE '2026-04-01'$$,
-  '/data/cpi', layout := 'iceberg', partition_level := 7, period_type := 'month',
+  '/data/cpi', layout := 'iceberg', period_type := 'month',
   value_semantics := 'MEASUREMENT', time_aggregation := 'mean', vintages := true);
 SELECT * FROM write_cell_dataset($$SELECT * FROM releases WHERE vintage_date = DATE '2026-04-01'$$,
   '/data/cpi', layout := 'iceberg', mode := 'append');

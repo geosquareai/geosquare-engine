@@ -222,7 +222,7 @@ class GeosquareCells:
 
     # -- tulis -----------------------------------------------------------------------------------
     def write(self, query: str, path: str, *, layout: str = "iceberg", mode: str | None = None,
-              partition_level: int | None = 7, row_group_size: int | None = None,
+              partition_level: int | None = None, row_group_size: int | None = None,
               value_semantics: str | dict | None = None, aggregation_rule: str | dict | None = None,
               fill_nulls: bool | None = None, column_metrics: str | None = None, domain_code: str | None = None,
               notes: str | None = None) -> dict:

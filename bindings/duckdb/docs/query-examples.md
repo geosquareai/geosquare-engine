@@ -42,10 +42,10 @@ SELECT * FROM write_cell_dataset('SELECT * FROM sample', '/data/pop_flat',
   layout := 'flat', value_semantics := 'COUNT', aggregation_rule := 'sum');
 
 SELECT * FROM write_cell_dataset('SELECT * FROM sample', '/data/pop_part',
-  layout := 'partitioned', partition_level := 7, value_semantics := 'COUNT', aggregation_rule := 'sum');
+  layout := 'partitioned', value_semantics := 'COUNT', aggregation_rule := 'sum');
 
 SELECT * FROM write_cell_dataset('SELECT * FROM sample', '/data/pop_ice',
-  layout := 'iceberg', partition_level := 7, value_semantics := 'COUNT', aggregation_rule := 'sum');
+  layout := 'iceberg', value_semantics := 'COUNT', aggregation_rule := 'sum');
 ```
 
 `write_cell_dataset` returns `(layout, path, files, rows)`. It sorts by `packed_id`, adds the
@@ -491,7 +491,7 @@ SELECT * FROM write_cell_dataset(
 
 -- a wide table (hundreds of value columns): keep manifest metrics to the id columns
 SELECT * FROM write_cell_dataset('SELECT * FROM sample', '/data/pop_wide',
-  layout := 'iceberg', partition_level := 7, column_metrics := 'key');
+  layout := 'iceberg', column_metrics := 'key');
 
 -- write from gid only (domain_code needed), at 1 km, from any query
 SELECT * FROM write_cell_dataset(
@@ -501,8 +501,10 @@ SELECT count(*), sum(population) FROM read_cell_dataset('/data/pop_1km');
 ```
 
 Options: `layout` (`flat` | `partitioned` | `iceberg`), `mode` (`create` | `overwrite` |
-`append`, append is Iceberg only), `partition_level` (default 5), `row_group_size`
-(default 8192), `identity` (`query` keeps gid, packed_id, x_idx, y_idx; `compact` keeps gid
+`append`, append is Iceberg only), `partition_level` (new table: 5, 100 km; level 5 or
+coarser: `level - 1`; an existing table keeps its own), `row_group_size`
+(new table: 131,072; an existing table keeps its stored value), `page_index` (default false),
+`identity` (`query` keeps gid, packed_id, x_idx, y_idx; `compact` keeps gid
 only), `value_semantics`, `aggregation_rule`, `fill_nulls` (default true), `column_metrics`
 (`auto` | `key` | `all`), `value_fields` / `coverage` / `source` / `notes`, and the `s3_*`
 options below.
@@ -563,7 +565,7 @@ GROUP BY 1 ORDER BY 1;
 
 -- not run in tests: write to S3 (keys from the secret's provider chain or AWS_* variables)
 SELECT * FROM write_cell_dataset('SELECT * FROM sample', 's3://my-bucket/prefix/pop',
-  layout := 'iceberg', partition_level := 7, s3_region := 'ap-southeast-3');
+  layout := 'iceberg', s3_region := 'ap-southeast-3');
 
 -- not run in tests: over plain HTTP(S) (CDN, static host): no listing, so the writer's
 -- index files are used (gid_prefixes.json, metadata/version-hint.text)
