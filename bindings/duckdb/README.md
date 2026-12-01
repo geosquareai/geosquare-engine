@@ -11,8 +11,10 @@ extension `geosquare_grid_duckdb`.
 ## Install
 
 Published repository (public, CORS enabled) with builds for every DuckDB release from 1.4.0
-to 2.0.0: `linux_amd64` and `linux_arm64` (glibc 2.28+), and for DuckDB-Wasm `wasm_eh`,
-`wasm_mvp` and `wasm_threads`:
+to 2.0.1: `linux_amd64` and `linux_arm64` (glibc 2.28+), `windows_amd64`, `osx_amd64` and
+`osx_arm64` (macOS 11+), and for DuckDB-Wasm `wasm_eh`, `wasm_mvp` and `wasm_threads`.
+DuckDB 1.4.5 (Python wheel) fails to install any extension from an `https://` repository,
+DuckDB's own included; use the same URL with `http://` there:
 
 ```sql
 SET allow_unsigned_extensions = true;   -- the build is not signed by DuckDB

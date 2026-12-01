@@ -2,7 +2,8 @@
 
 ## 0.4.0 (DuckDB extension `geosquare_v2`)
 
-Not published yet. Details and measurements: `bindings/duckdb/README.md`, section "0.4.0:
+Published 2026-12-01 to `https://geosquare-static.s3.ap-southeast-3.amazonaws.com/geosquare-v2`
+(DuckDB 1.4.0 to 2.0.1, all native and Wasm platforms). Details and measurements: `bindings/duckdb/README.md`, section "0.4.0:
 storage layout".
 
 ### Changed
