@@ -13,6 +13,12 @@ use geosquare_core::{codec, domain, geo, packing, topology, Cell};
 use std::error::Error;
 
 type R = Result<(), Box<dyn Error>>;
+/// Label, type and bucket columns of a period argument, one entry per row.
+type PeriodColumns = (Vec<Option<String>>, Vec<Option<String>>, Vec<Option<i32>>);
+/// One `feature_cells` result: cell, share, rec, cov.
+type WeightedCell = (Cell, f64, i64, Option<f64>);
+/// One output row: GID, packed id, share, rec, cov.
+type WeightedRow = (String, i64, f64, i64, Option<f64>);
 
 pub const URI_PREFIX: &str = "geosquare:v2:";
 
@@ -55,11 +61,11 @@ fn string_lists(
         }
         let (off, len) = lv.get_entry(i);
         let mut items = Vec::with_capacity(len);
-        for k in off..off + len {
+        for (k, &item) in raw.iter().enumerate().skip(off).take(len) {
             if is_null(&child, k) {
                 return Err("a GID list holds NULL".into());
             }
-            let mut s = raw[k];
+            let mut s = item;
             items.push(DuckString::new(&mut s).as_str().to_string());
         }
         out.push(Some(items));
@@ -1206,12 +1212,7 @@ impl VScalar for LonLatToV1Gid {
 // ---------- time cube periods (cell_time_values) ----------
 
 /// (label, period_type, bucket) columns starting at `col`; bucket only when `with_bucket`.
-fn period_args(
-    input: &DataChunkHandle,
-    col: usize,
-    with_bucket: bool,
-    n: usize,
-) -> (Vec<Option<String>>, Vec<Option<String>>, Vec<Option<i32>>) {
+fn period_args(input: &DataChunkHandle, col: usize, with_bucket: bool, n: usize) -> PeriodColumns {
     let labels = strings(input, col, n);
     let types = strings(input, col + 1, n);
     let buckets = if with_bucket {
@@ -1362,12 +1363,6 @@ impl VScalar for PeriodRollup {
     }
 }
 
-/// Register every scalar function.
-///
-/// Engine names that clash with DuckDB are not registered, so results never depend
-/// on the DuckDB version: `encode`/`decode` are DuckDB BLOB built-ins (DuckDB 1.4
-/// resolves `decode('<gid>')` to the built-in), and `UNPACK(...)` is DuckDB syntax.
-/// Use the v2 names `canonical_to_gid`, `gid_to_canonical` and `unpack_int64`.
 // ---------- cell_compact_set (crate::compact) ----------
 
 fn compact_err(e: Box<dyn Error + Send + Sync>) -> Box<dyn Error> {
@@ -1506,7 +1501,7 @@ pub fn feature_cells(
     level: u8,
     crs: &str,
     boundary: Option<(&crate::boundary::Boundary, crate::boundary::Rule)>,
-) -> Result<Vec<(Cell, f64, i64, Option<f64>)>, Box<dyn Error>> {
+) -> Result<Vec<WeightedCell>, Box<dyn Error>> {
     use crate::boundary::Rule;
     // With a boundary: points must be covered (COVERS_POINT); the cells of lines and
     // polygons must pass the cell rule, and shares are taken over the cells kept.
@@ -1534,7 +1529,7 @@ pub fn feature_cells(
             crate::lines::points_to_cells(d, &kept, level, crs, false)
                 .map_err(|e| e.to_string())?
                 .into_iter()
-                .map(|(c, n)| (c, n as f64, n as i64, None))
+                .map(|(c, n)| (c, n as f64, n, None))
                 .collect()
         }
         geom::Geometry::Polygons(p) => {
@@ -1574,7 +1569,7 @@ pub fn feature_cells(
         geom::Geometry::Points(p) => crate::lines::points_to_cells(d, &p, level, crs, false)
             .map_err(|e| e.to_string())?
             .into_iter()
-            .map(|(c, n)| (c, n as f64, n as i64, None))
+            .map(|(c, n)| (c, n as f64, n, None))
             .collect(),
     })
 }
@@ -1613,8 +1608,7 @@ impl VScalar for GeometryToCells {
         } else {
             (vec![None; n], vec![None; n], vec![None; n])
         };
-        let mut rows: Vec<Option<Vec<(String, i64, f64, i64, Option<f64>)>>> =
-            Vec::with_capacity(n);
+        let mut rows: Vec<Option<Vec<WeightedRow>>> = Vec::with_capacity(n);
         for i in 0..n {
             rows.push(match (&code[i], &wkt[i], level[i]) {
                 (Some(c), Some(w), Some(l)) => {
@@ -1856,6 +1850,12 @@ impl VScalar for FileSha256 {
     }
 }
 
+/// Register every scalar function.
+///
+/// Engine names that clash with DuckDB are not registered, so results never depend
+/// on the DuckDB version: `encode`/`decode` are DuckDB BLOB built-ins (DuckDB 1.4
+/// resolves `decode('<gid>')` to the built-in), and `UNPACK(...)` is DuckDB syntax.
+/// Use the v2 names `canonical_to_gid`, `gid_to_canonical` and `unpack_int64`.
 pub fn register(con: &Connection) -> Result<(), Box<dyn Error>> {
     con.register_scalar_function::<PointToCell>("point_to_cell")?;
     con.register_scalar_function::<PackInt64>("pack_int64")?;

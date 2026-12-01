@@ -208,7 +208,7 @@ pub fn plan_validate(p: &Params) -> Result<Plan, E> {
                     let why = g
                         .chars()
                         .enumerate()
-                        .find(|(i, c)| *i < 14 && !regexp_ok(&g[..*i + c.len_utf8()].chars().skip(0).collect::<String>()))
+                        .find(|(i, c)| *i < 14 && !regexp_ok(&g[..*i + c.len_utf8()]))
                         .map(|(i, c)| format!("character {} is invalid at level {} (base {})", py_repr(&c.to_string()), i + 1, geosquare_core::codec::SUBDIVISIONS[i]))
                         .unwrap_or_else(|| e.to_string());
                     format!("row {n} for sumber_id {} has an invalid gid {}: {why}", py_repr(&s), py_repr(&g))

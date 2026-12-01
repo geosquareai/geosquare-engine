@@ -372,7 +372,10 @@ pub(crate) fn rank(g: &Grain) -> u32 {
 pub fn nests(fine: &Grain, coarse: &Grain) -> bool {
     use Kind::*;
     match (fine.kind, coarse.kind) {
-        (Hour, Hour) => coarse.bucket.unwrap_or(1) % fine.bucket.unwrap_or(1) == 0,
+        (Hour, Hour) => coarse
+            .bucket
+            .unwrap_or(1)
+            .is_multiple_of(fine.bucket.unwrap_or(1)),
         (Week, Week) => true,
         (Week, _) => false,
         (Hour | Day, Week) => true,

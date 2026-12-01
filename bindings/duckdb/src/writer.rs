@@ -1276,7 +1276,7 @@ fn stage(lease: &Lease, query: &str, o: &Options) -> Result<Staged, E> {
     };
     let mut outer = String::new();
     if vintages {
-        let fallback = o.vintage_date.clone().unwrap_or_else(|| today_utc());
+        let fallback = o.vintage_date.clone().unwrap_or_else(today_utc);
         select.push(if has("vintage_date") {
             "CAST(vintage_date AS DATE) AS vintage_date".to_string()
         } else {
