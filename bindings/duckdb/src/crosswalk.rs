@@ -65,7 +65,7 @@ fn check_manifest(lease: &sql::Lease, m: &Json) -> Result<i64, E> {
         return Err(format!("manifest weight_kind must be one of {}", k.join(", ")).into());
     }
     for f in ["source_description", "registry_version"] {
-        if !m[f].as_str().is_some_and(|s| !s.trim().is_empty()) {
+        if m[f].as_str().is_none_or(|s| s.trim().is_empty()) {
             return Err(format!("manifest {f} must be a non-empty string").into());
         }
     }
