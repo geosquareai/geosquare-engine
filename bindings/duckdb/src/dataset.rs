@@ -1438,7 +1438,10 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
     if latest {
         // The period each cube took, per cube (labels differ between cubes).
         for (i, alias) in aliases.iter().enumerate().filter(|(i, _)| timed[*i]) {
-            select.push(format!("t{i}.period AS {}", sql::ident(&format!("{alias}__period"))));
+            select.push(format!(
+                "t{i}.period AS {}",
+                sql::ident(&format!("{alias}__period"))
+            ));
         }
     }
     if rollup {
