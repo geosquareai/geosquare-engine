@@ -35,11 +35,12 @@ for roll, extra in (("", "coverage_ratio"), (", rollup_level := 9" + RU, "covera
         assert close(people, ra[0]) and close(pop_a, ra[1]) and close(hazard, rb[0]) and close(pop_b, rb[1]), (g, roll)
         assert close(cov, ra[2] if ra[2] is not None else rb[2]), (g, cov)
 assert c.execute("SELECT count(*) FILTER (WHERE hazard IS NULL) FROM query_cell_datasets(?, geometry := ?, fill_nulls := false)", [paths, Q]).fetchone()[0] > 0
-# levels differ: only with rollup_level
-try:
-    c.execute("SELECT * FROM query_cell_datasets(?, geometry := ?)", [[paths[0], f"{d}/people_1km"], Q]); raise AssertionError("levels")
-except duckdb.Error as e:
-    assert "rollup_level" in str(e), e
+# levels differ: rows at the finest level (50 m); the 1 km COUNT is split over its 400 children
+# (this was an error before; tests/test_serving.py has the full oracle)
+r = c.execute("SELECT count(*), sum(people__people), sum(people_1km__people * 400 * coverage_ratio) FROM query_cell_datasets(?, geometry := ?)",
+              [[paths[0], f"{d}/people_1km"], Q]).fetchone()
+w = c.execute(f"SELECT count(*) FROM polygon_to_cells('ID', '{Q}', 12) k WHERE left(k.gid, 9) IN (SELECT gid FROM read_cell_dataset('{d}/people_1km'))").fetchone()[0]
+assert r[0] == w and close(r[1], c.execute(f"SELECT sum(people) FROM query_cell_dataset('{paths[0]}', geometry := ?)", [Q]).fetchone()[0]), r
 r = c.execute("SELECT sum(people__people), sum(people_1km__people) FROM query_cell_datasets(?, bbox := [106.70, -6.30, 106.95, -6.10], rollup_level := 9, max_candidate_limit := 1000000)", [[paths[0], f"{d}/people_1km"]]).fetchone()
 assert close(r[0], r[1]), r
 g = c.execute("SELECT cell_geometry FROM query_cell_datasets(?, geometry := ?, rollup_level := 9, rollup_rule := '{\"hazard\": \"max\"}', with_geometry := 'geojson') LIMIT 1", [paths, Q]).fetchone()[0]

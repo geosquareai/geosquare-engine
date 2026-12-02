@@ -4,7 +4,7 @@
  *   npx tsx examples/node-write.ts input.parquet /data/my_dataset iceberg
  *   npx tsx examples/node-write.ts points.csv s3://bucket/prefix/my_dataset iceberg   # kolom lon, lat, value
  *
- * Titik (lon, lat) dijumlah per sel 50 m; NULL ditulis 0; partisi 10 km (level 7).
+ * Titik (lon, lat) dijumlah per sel 50 m; NULL ditulis 0; partisi bawaan ekstensi (level 5 = 100 km, row group 131.072).
  */
 import { GeosquareCells, sqlString } from '../src/node';
 
@@ -34,7 +34,6 @@ try {
   const r = await gs.write(query, target, {
     layout: layout as 'flat' | 'partitioned' | 'iceberg',
     mode: 'overwrite',
-    partitionLevel: layout === 'flat' ? undefined : 7,
     valueSemantics: 'COUNT',
     aggregationRule: 'sum',
     columnMetrics: values.length > 100 ? 'key' : 'auto',

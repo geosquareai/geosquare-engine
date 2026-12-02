@@ -1,0 +1,129 @@
+{
+  "current-schema-id": 0,
+  "current-snapshot-id": 1242249321109457717,
+  "default-sort-order-id": 1,
+  "default-spec-id": 0,
+  "format-version": 2,
+  "last-column-id": 6,
+  "last-partition-id": 1000,
+  "last-sequence-number": 1,
+  "last-updated-ms": 1796026986340,
+  "location": "/mnt/data/REPO/serving-tmp/legacy_gen/cells",
+  "metadata-log": [],
+  "partition-specs": [
+    {
+      "fields": [
+        {
+          "field-id": 1000,
+          "name": "pk_trunc",
+          "source-id": 2,
+          "transform": "truncate[1024]"
+        }
+      ],
+      "spec-id": 0
+    }
+  ],
+  "properties": {
+    "geosquare.dataset_info": "{\"columns\":{\"hazard\":{\"description\":null,\"unit\":null},\"people\":{\"description\":null,\"unit\":null}},\"data_period\":null,\"data_version\":null,\"description\":null,\"title\":null}",
+    "geosquare.manifest": "{\"coverage\":{\"assignment_method\":\"unspecified\",\"boundary_policy\":null,\"boundary_sha256\":null,\"coverage_mode\":null,\"length_mode\":null,\"min_coverage\":null},\"dataset_type\":\"cell_values\",\"domain_code\":\"ID\",\"domain_id\":1,\"grid_system\":\"geosquare\",\"grid_version\":\"v2\",\"identity\":{\"gid_column\":\"gid\",\"packed_id_column\":\"packed_id\",\"unique_gid\":true,\"uri_prefix\":\"geosquare:v2:ID:\",\"x_idx_column\":\"x_idx\",\"y_idx_column\":\"y_idx\"},\"level\":12,\"manifest_version\":\"1.0\",\"profile_version\":\"2.2.0-explicit-datum\",\"provenance\":{\"aggregation_rule\":null,\"created_at\":\"2026-11-30T08:23:06Z\",\"created_by\":\"geosquare_v2 duckdb extension 0.1.0\",\"generator\":\"write_cell_dataset\",\"notes\":null,\"value_semantics\":null},\"registry_version\":\"2.0.0\",\"source\":{\"format\":\"duckdb_query\",\"geometry_type\":null,\"source_crs\":null,\"source_dataset\":null,\"source_id_column\":null,\"source_row_count\":null},\"storage\":{\"geometry_column\":null,\"geometry_crs\":null,\"geometry_format\":null,\"parquet_compression\":\"zstd\",\"partitioning\":[\"domain_code\",\"level\",\"iceberg:truncate(1024,packed_id)\"],\"row_count\":529,\"sorted_by\":[\"packed_id\"],\"unique_cell_count\":529},\"value_fields\":[{\"aggregation_rule\":null,\"logical_type\":\"numeric\",\"name\":\"people\",\"nullable\":true,\"parquet_type\":\"double\",\"semantics\":\"COUNT\",\"unit\":null},{\"aggregation_rule\":null,\"logical_type\":\"numeric\",\"name\":\"hazard\",\"nullable\":true,\"parquet_type\":\"double\",\"semantics\":\"MEASUREMENT\",\"unit\":null}]}",
+    "write.metadata.metrics.column.packed_id": "full",
+    "write.parquet.compression-codec": "zstd"
+  },
+  "refs": {
+    "main": {
+      "snapshot-id": 1242249321109457717,
+      "type": "branch"
+    }
+  },
+  "schemas": [
+    {
+      "fields": [
+        {
+          "id": 1,
+          "name": "gid",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "id": 2,
+          "name": "packed_id",
+          "required": false,
+          "type": "long"
+        },
+        {
+          "id": 3,
+          "name": "x_idx",
+          "required": false,
+          "type": "long"
+        },
+        {
+          "id": 4,
+          "name": "y_idx",
+          "required": false,
+          "type": "long"
+        },
+        {
+          "id": 5,
+          "name": "people",
+          "required": false,
+          "type": "double"
+        },
+        {
+          "id": 6,
+          "name": "hazard",
+          "required": false,
+          "type": "double"
+        }
+      ],
+      "schema-id": 0,
+      "type": "struct"
+    }
+  ],
+  "snapshot-log": [
+    {
+      "snapshot-id": 1242249321109457717,
+      "timestamp-ms": 1796026986340
+    }
+  ],
+  "snapshots": [
+    {
+      "manifest-list": "/mnt/data/REPO/serving-tmp/legacy_gen/cells/metadata/snap-1242249321109457717-1-5249d167-c876-40c1-a82b-453f293bfc72.avro",
+      "schema-id": 0,
+      "sequence-number": 1,
+      "snapshot-id": 1242249321109457717,
+      "summary": {
+        "added-data-files": "4",
+        "added-files-size": "13640",
+        "added-records": "529",
+        "changed-partition-count": "4",
+        "geosquare-writer": "geosquare_v2 duckdb extension 0.1.0",
+        "operation": "append",
+        "total-data-files": "4",
+        "total-delete-files": "0",
+        "total-equality-deletes": "0",
+        "total-files-size": "13640",
+        "total-position-deletes": "0",
+        "total-records": "529"
+      },
+      "timestamp-ms": 1796026986340
+    }
+  ],
+  "sort-orders": [
+    {
+      "fields": [],
+      "order-id": 0
+    },
+    {
+      "fields": [
+        {
+          "direction": "asc",
+          "null-order": "nulls-first",
+          "source-id": 2,
+          "transform": "identity"
+        }
+      ],
+      "order-id": 1
+    }
+  ],
+  "table-uuid": "86cc37d7-b86f-4834-936f-533f21e0b88f"
+}

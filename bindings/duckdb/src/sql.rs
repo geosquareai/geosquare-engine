@@ -39,6 +39,141 @@ unsafe impl Sync for Pool {}
 thread_local! {
     /// The pool of the database whose function is running on this thread.
     static CURRENT: RefCell<Option<Arc<Pool>>> = const { RefCell::new(None) };
+    /// What the planner of the table function being bound on this thread leaves for execution.
+    static EXTRAS: RefCell<Extras> = RefCell::new(Extras::default());
+}
+
+/// Side results of planning, kept with the bound function: files to warm before the query runs,
+/// and row sets (`rows::Guard`) its SQL reads.
+#[derive(Default)]
+pub struct Extras {
+    /// (file, size in bytes when known), planned data files to warm.
+    pub prefetch: Vec<(String, Option<i64>)>,
+    pub guards: Vec<crate::rows::Guard>,
+}
+
+impl Extras {
+    pub fn extend(&mut self, other: Extras) {
+        self.prefetch.extend(other.prefetch);
+        self.guards.extend(other.guards);
+    }
+}
+
+/// Hand planning side results to the function being bound on this thread.
+pub fn keep(extras: Extras) {
+    EXTRAS.with(|e| e.borrow_mut().extend(extras));
+}
+
+/// Data files up to this size are fetched whole before a planned query runs:
+/// `GEOSQUARE_V2_WHOLE_FILE_BYTES`, default 1 MiB; 0 turns prefetching off.
+pub fn whole_file_limit() -> i64 {
+    std::env::var("GEOSQUARE_V2_WHOLE_FILE_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(1 << 20)
+}
+
+/// Files up to this size are fetched whole when a query reads at least half of the columns
+/// and DuckDB reads column chunks with one request each (before 2.0):
+/// `GEOSQUARE_V2_WHOLE_FILE_WIDE_BYTES`, default 16 MiB.
+fn whole_file_wide_limit() -> i64 {
+    std::env::var("GEOSQUARE_V2_WHOLE_FILE_WIDE_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(16 << 20)
+}
+
+/// Warm DuckDB's external file cache with the files a planned query reads, in parallel, before
+/// the query runs: a file is fetched whole with one GET (`read_blob`) when it is at most
+/// `whole_file_limit()`, or when the query reads at least half of the columns (`share`) on a
+/// DuckDB that reads each column chunk with its own request (before 2.0, where a 228-column
+/// read of two 1.7 MB files took 923 requests) and the file is at most
+/// `GEOSQUARE_V2_WHOLE_FILE_WIDE_BYTES`; other files get only their footer
+/// (`parquet_file_metadata`). Without this the Parquet reader opens the files of a query one
+/// after another at bind and scan time. Up to `GEOSQUARE_V2_PREFETCH_THREADS` (default 16) free
+/// pool connections are used. Best effort: skipped without the external file cache (DuckDB <
+/// 1.3, `enable_external_file_cache = false`) and for files already in it; errors are left to
+/// the query itself.
+fn prefetch(files: &[(String, Option<i64>)], share: f64) {
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (files, share);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let Ok(first) = lease() else { return };
+        let one = |sql: &str| {
+            query_text_on(&first, sql)
+                .ok()
+                .and_then(|r| r.into_iter().next()?.into_iter().next().flatten())
+        };
+        if one("SELECT current_setting('enable_external_file_cache')::VARCHAR").as_deref()
+            != Some("true")
+        {
+            return;
+        }
+        let cached: std::collections::HashSet<String> = query_text_on(
+            &first,
+            "SELECT DISTINCT path FROM duckdb_external_file_cache()",
+        )
+        .map(|rows| {
+            rows.into_iter()
+                .filter_map(|r| r.into_iter().next().flatten())
+                .collect()
+        })
+        .unwrap_or_default();
+        // DuckDB 2.0 merges the column chunks of a row group into few requests; before, one each.
+        let merges = one("SELECT current_setting('parquet_prefetch_column_gap')::VARCHAR")
+            .is_some()
+            || query_text_on(
+                &first,
+                "SELECT 1 FROM duckdb_settings() WHERE name = 'parquet_prefetch_column_gap'",
+            )
+            .is_ok_and(|r| !r.is_empty());
+        let (small, wide) = (whole_file_limit(), whole_file_wide_limit());
+        let todo: Vec<(&String, bool)> = files
+            .iter()
+            .filter(|(f, _)| !cached.contains(f))
+            .map(|(f, size)| {
+                let whole =
+                    size.is_some_and(|s| s <= small || (!merges && share >= 0.5 && s <= wide));
+                (f, whole)
+            })
+            .collect();
+        if todo.is_empty() {
+            return;
+        }
+        let max = std::env::var("GEOSQUARE_V2_PREFETCH_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(16)
+            .clamp(1, 256);
+        let want = max.min(todo.len());
+        let mut leases = vec![first];
+        while leases.len() < want {
+            match lease() {
+                Ok(l) => leases.push(l),
+                Err(_) => break, // other queries hold the rest of the pool
+            }
+        }
+        let queue = std::sync::Mutex::new(todo.into_iter());
+        std::thread::scope(|s| {
+            for l in &leases {
+                let queue = &queue;
+                s.spawn(move || loop {
+                    let Some((f, whole)) = queue.lock().unwrap().next() else {
+                        break;
+                    };
+                    let sql = if whole {
+                        format!("SELECT octet_length(content) FROM read_blob({})", lit(f))
+                    } else {
+                        format!("SELECT count(*) FROM parquet_file_metadata({})", lit(f))
+                    };
+                    let _ = query_text_on(l, &sql);
+                });
+            }
+        });
+    }
 }
 
 /// Open `n` connections for inner queries. Call during `LOAD`, once per database.
@@ -125,6 +260,65 @@ pub fn par_map<T: Send, R: Send>(
         .into_iter()
         .map(|r| r.expect("every item ran"))
         .collect())
+}
+
+/// Run `f(lease, item)` for every item on `first` plus up to `max - 1` more pool connections
+/// that are free right now (none free: everything runs on `first`). For I/O-bound planning
+/// steps (manifests, footers) that must not fail when other queries hold the pool. The first
+/// error is returned after the running items finish.
+pub fn par_best<T: Send, R: Send>(
+    first: &Lease,
+    items: Vec<T>,
+    max: usize,
+    f: impl Fn(&Lease, T) -> Result<R, E> + Sync,
+) -> Result<Vec<R>, E> {
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = max;
+        return items.into_iter().map(|i| f(first, i)).collect();
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let n = items.len();
+        let mut extra = Vec::new();
+        while extra.len() + 1 < max.min(n) {
+            match lease() {
+                Ok(l) => extra.push(l),
+                Err(_) => break,
+            }
+        }
+        if extra.is_empty() {
+            return items.into_iter().map(|i| f(first, i)).collect();
+        }
+        let queue = std::sync::Mutex::new(items.into_iter().enumerate());
+        let results: std::sync::Mutex<Vec<Option<Result<R, String>>>> =
+            std::sync::Mutex::new((0..n).map(|_| None).collect());
+        let pool = current_pool();
+        std::thread::scope(|s| {
+            for l in std::iter::once(first).chain(extra.iter()) {
+                let (queue, results, f, pool) = (&queue, &results, &f, pool.clone());
+                s.spawn(move || {
+                    let work = || loop {
+                        let Some((i, item)) = queue.lock().unwrap().next() else {
+                            break;
+                        };
+                        let r = f(l, item).map_err(|e| e.to_string());
+                        results.lock().unwrap()[i] = Some(r);
+                    };
+                    match &pool {
+                        Some(p) => with_pool(p, work),
+                        None => work(),
+                    }
+                });
+            }
+        });
+        results
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.expect("every item ran").map_err(E::from))
+            .collect()
+    }
 }
 
 /// Run `f` with `pool` as this thread's current pool (restoring the previous one).
@@ -274,6 +468,8 @@ pub enum Kind {
     Float,
     FloatList,
     TextList,
+    /// BIGINT[] (cell lists).
+    IntList,
     /// ANY: a VARCHAR or a list of VARCHAR (read as Param::Text or Param::List).
     TextOrList,
 }
@@ -294,6 +490,12 @@ impl Kind {
                 }
                 Kind::TextList => {
                     let mut child = duckdb_create_logical_type(DUCKDB_TYPE_DUCKDB_TYPE_VARCHAR);
+                    let l = duckdb_create_list_type(child);
+                    duckdb_destroy_logical_type(&mut child);
+                    l
+                }
+                Kind::IntList => {
+                    let mut child = duckdb_create_logical_type(DUCKDB_TYPE_DUCKDB_TYPE_BIGINT);
                     let l = duckdb_create_list_type(child);
                     duckdb_destroy_logical_type(&mut child);
                     l
@@ -355,6 +557,15 @@ impl Kind {
                         for i in 0..n {
                             let c = duckdb_get_list_child(v, i);
                             items.push(Kind::Text.read(c));
+                        }
+                        Param::List(items)
+                    }
+                    Kind::IntList => {
+                        let n = duckdb_get_list_size(v);
+                        let mut items = Vec::with_capacity(n as usize);
+                        for i in 0..n {
+                            let c = duckdb_get_list_child(v, i);
+                            items.push(Kind::Int.read(c));
                         }
                         Param::List(items)
                     }
@@ -420,6 +631,8 @@ struct Spec {
 struct Bound {
     pool: Arc<Pool>,
     kind: BoundKind,
+    /// Prefetch list and row sets of the plan (row sets must outlive every execution).
+    extras: Extras,
 }
 
 enum BoundKind {
@@ -568,6 +781,7 @@ unsafe extern "C" fn proxy_bind(info: duckdb_bind_info) {
             );
         }
         let params = Params { positional, named };
+        EXTRAS.with(|e| *e.borrow_mut() = Extras::default());
         let result: Result<BoundKind, E> =
             with_pool(&spec.pool, || match (spec.planner)(&params)? {
                 plan @ (Plan::Query(_) | Plan::Typed(..)) => {
@@ -609,9 +823,11 @@ unsafe extern "C" fn proxy_bind(info: duckdb_bind_info) {
                     ))
                 }
             });
+        let extras = EXTRAS.with(|e| std::mem::take(&mut *e.borrow_mut()));
         match result.map(|kind| Bound {
             pool: spec.pool.clone(),
             kind,
+            extras,
         }) {
             Ok(b) => duckdb_bind_set_bind_data(
                 info,
@@ -705,7 +921,14 @@ unsafe extern "C" fn proxy_init(info: duckdb_init_info) {
                 } else {
                     format!("SELECT {} FROM ({sql}) AS gs_proj", cols.join(", "))
                 };
-                with_pool(&bound.pool, || start(&sql))
+                let share = cols.iter().filter(|c| !c.starts_with("0::")).count() as f64
+                    / names.len().max(1) as f64;
+                with_pool(&bound.pool, || {
+                    if !bound.extras.prefetch.is_empty() {
+                        prefetch(&bound.extras.prefetch, share);
+                    }
+                    start(&sql)
+                })
             }
             BoundKind::Action(..) => Ok(Running {
                 _lease: None,

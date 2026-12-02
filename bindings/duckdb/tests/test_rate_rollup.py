@@ -78,11 +78,17 @@ refused(
     [src, f"{d}/no_weight", SEM, RULE],
     "weighted_mean needs a space_weight",
 )
+# Without rollup_level the rule is stored with a 1.0 dataset (dataset_info), checked the same way
+# (this used to be refused with "need rollup_level").
 refused(
     "SELECT * FROM write_cell_dataset(?, ?, value_semantics := ?, space_aggregation := ?)",
     [src, f"{d}/no_level", SEM, RULE],
-    "need rollup_level",
+    "weighted_mean needs a space_weight",
 )
+c.execute("SELECT * FROM write_cell_dataset(?, ?, value_semantics := ?, space_aggregation := ?, space_weight := ?)",
+          [src, f"{d}/stored", SEM, RULE, WEIGHT]).fetchall()
+stored = json.loads(c.execute("SELECT dataset_info FROM cell_dataset_info(?)", [f"{d}/stored"]).fetchone()[0])["columns"]["rate"]
+check(stored["space_aggregation"] == "weighted_mean" and stored["space_weight"] == "people", f"stored rule {stored}")
 
 # Query path: the rule and weight are given to the read; the stored dataset has none (1.0).
 fine = f"{d}/fine"

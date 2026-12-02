@@ -23,7 +23,15 @@ use std::collections::BTreeMap;
 pub const VERSION: &str = "1.1";
 const SPEC_VERSION: &str = "2.0";
 const SHARE_POLICIES: [&str; 3] = ["internal", "k_anon_only", "public"];
-const REFRESH: [&str; 6] = ["once", "daily", "weekly", "monthly", "yearly", "irregular"];
+const REFRESH: [&str; 7] = [
+    "once",
+    "daily",
+    "weekly",
+    "monthly",
+    "quarterly",
+    "yearly",
+    "irregular",
+];
 
 /// Governance and lineage parameters of a write. Only manifest 1.1 records them.
 #[derive(Debug, Clone, Default)]
@@ -65,6 +73,8 @@ pub struct Facts {
     pub bbox: Option<[f64; 4]>,
     /// `storage.data_files` entries, in the order the files are listed.
     pub data_files: Vec<Json>,
+    /// `extent.compact_set_path`: the compact cell set of the covered cells, when written.
+    pub compact_set_path: Option<String>,
 }
 
 /// Check the parameter values the 1.1 schema allows. Runs before the target is cleared.
@@ -400,7 +410,7 @@ pub fn apply(manifest: &mut Json, facts: &Facts, governance: Json, derived: Json
     manifest["manifest_version"] = json!(VERSION);
     manifest["extent"] = json!({
         "bbox_wgs84": facts.bbox.map(|b| b.to_vec()),
-        "compact_set_path": null,
+        "compact_set_path": facts.compact_set_path,
     });
     manifest["governance"] = governance;
     manifest["storage"]["data_files"] = json!(facts.data_files);
@@ -568,7 +578,7 @@ mod tests {
             "string",
             "CATEGORICAL",
             Some("majority_weighted"),
-            None
+            Some("w")
         )])
         .is_err());
         assert!(resolve_fields(&[field("n", "int64", "MEASUREMENT", None, Some("area"))]).is_err());

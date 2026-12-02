@@ -2,10 +2,15 @@
 //! `geosquare_v2.timecube`): one row per (cell, period), one period type per dataset, every
 //! label a half-open UTC interval.
 //!
-//! Labels: `YYYY` (year), `YYYY-MM` (month), `YYYY-MM-DD` (day), `YYYY-MM-DDTHH` (hour, the
-//! start of a bucket of 1, 2, 3, 4, 6, 8 or 12 hours aligned to 00 UTC). Years 0001-9999, real
-//! dates only, ASCII digits, no offsets or short forms. Within one period type the labels
-//! have a fixed width, so their text order is their time order.
+//! Labels: `YYYY` (year), `YYYY-Qn` (quarter), `YYYY-MM` (month), `YYYY-Www` (ISO week, Monday
+//! 00:00 UTC to the next Monday; the year is the ISO week-year), `YYYY-MM-DD` (day),
+//! `YYYY-MM-DDTHH` (hour, the start of a bucket of 1, 2, 3, 4, 6, 8 or 12 hours aligned to 00
+//! UTC). Years 0001-9999, real dates only, ASCII digits, no offsets or short forms. Within one
+//! period type the labels have a fixed width, so their text order is their time order.
+//!
+//! `quarter` and `week` are extensions of geosquare-v2 (whose time cube has year, month, day
+//! and hour). Nesting is exact only along hour -> day -> month -> quarter -> year and
+//! hour -> day -> week: a week does not lie inside one month, quarter or year.
 
 use std::error::Error;
 
@@ -16,7 +21,9 @@ pub const BUCKET_HOURS: [u32; 7] = [1, 2, 3, 4, 6, 8, 12];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Year,
+    Quarter,
     Month,
+    Week,
     Day,
     Hour,
 }
@@ -32,13 +39,16 @@ impl Grain {
     pub fn new(period_type: &str, bucket_hours: Option<i64>) -> Result<Grain, E> {
         let kind = match period_type {
             "year" => Kind::Year,
+            "quarter" => Kind::Quarter,
             "month" => Kind::Month,
+            "week" => Kind::Week,
             "day" => Kind::Day,
             "hour" => Kind::Hour,
             other => {
-                return Err(
-                    format!("unknown period_type {other:?} (year, month, day or hour)").into(),
+                return Err(format!(
+                    "unknown period_type {other:?} (year, quarter, month, week, day or hour)"
                 )
+                .into())
             }
         };
         let bucket = match (kind, bucket_hours) {
@@ -88,7 +98,9 @@ impl Grain {
     pub fn name(&self) -> &'static str {
         match self.kind {
             Kind::Year => "year",
+            Kind::Quarter => "quarter",
             Kind::Month => "month",
+            Kind::Week => "week",
             Kind::Day => "day",
             Kind::Hour => "hour",
         }
@@ -98,15 +110,20 @@ impl Grain {
     pub fn width(&self) -> usize {
         match self.kind {
             Kind::Year => 4,
+            Kind::Quarter => 7,
             Kind::Month => 7,
+            Kind::Week => 8,
             Kind::Day => 10,
             Kind::Hour => 13,
         }
     }
 
-    /// Length of a period in seconds when fixed (day, hour); None for months and years.
-    fn fixed_seconds(&self) -> Option<i64> {
+    /// Length of a period in seconds when fixed (week, day, hour); None for months, quarters
+    /// and years. Weeks start on Mondays, not at multiples of 7 days from 1970-01-01 (a
+    /// Thursday): use `label_containing` to align an instant.
+    pub(crate) fn fixed_seconds(&self) -> Option<i64> {
         match self.kind {
+            Kind::Week => Some(7 * 86_400),
             Kind::Day => Some(86_400),
             Kind::Hour => Some(3_600 * self.bucket.unwrap_or(1) as i64),
             _ => None,
@@ -159,6 +176,25 @@ fn bad(label: &str, grain: &Grain, why: &str) -> E {
     format!("{label:?} is not a valid {} label: {why}", grain.name()).into()
 }
 
+/// Day of the week of days since 1970-01-01: 0 Monday ... 6 Sunday.
+fn weekday(days: i64) -> i64 {
+    (days + 3).rem_euclid(7)
+}
+
+/// Days since 1970-01-01 of the Monday that starts ISO week 1 of ISO week-year `y` (the week
+/// holding 4 January).
+fn iso_week1(y: i64) -> i64 {
+    let jan4 = days_from_civil(y, 1, 4);
+    jan4 - weekday(jan4)
+}
+
+/// ISO week-year and week number (1 to 53) of a day.
+fn iso_week(days: i64) -> (i64, i64) {
+    let thursday = days - weekday(days) + 3;
+    let (y, _, _) = civil_from_days(thursday);
+    (y, (thursday - iso_week1(y)) / 7 + 1)
+}
+
 /// UTC start of a label, in seconds since 1970-01-01.
 pub fn parse_label(label: &str, grain: &Grain) -> Result<i64, E> {
     let b = label.as_bytes();
@@ -168,6 +204,35 @@ pub fn parse_label(label: &str, grain: &Grain) -> Result<i64, E> {
     let year = digits(&b[0..4]).ok_or_else(|| bad(label, grain, "wrong format"))?;
     if year < 1 {
         return Err(bad(label, grain, "year 0000 does not exist"));
+    }
+    match grain.kind {
+        Kind::Quarter => {
+            if b[4] != b'-' || b[5] != b'Q' {
+                return Err(bad(label, grain, "wrong format (YYYY-Qn)"));
+            }
+            let q = digits(&b[6..7]).ok_or_else(|| bad(label, grain, "wrong format (YYYY-Qn)"))?;
+            if !(1..=4).contains(&q) {
+                return Err(bad(label, grain, "quarter must be 1 to 4"));
+            }
+            return Ok(days_from_civil(year, 3 * (q - 1) + 1, 1) * 86_400);
+        }
+        Kind::Week => {
+            if b[4] != b'-' || b[5] != b'W' {
+                return Err(bad(label, grain, "wrong format (YYYY-Www, ISO week)"));
+            }
+            let w = digits(&b[6..8])
+                .ok_or_else(|| bad(label, grain, "wrong format (YYYY-Www, ISO week)"))?;
+            let weeks = (iso_week1(year + 1) - iso_week1(year)) / 7;
+            if w < 1 || w > weeks {
+                return Err(bad(
+                    label,
+                    grain,
+                    &format!("ISO week-year {year:04} has weeks 01 to {weeks}"),
+                ));
+            }
+            return Ok((iso_week1(year) + 7 * (w - 1)) * 86_400);
+        }
+        _ => {}
     }
     let (mut month, mut day, mut hour) = (1, 1, 0);
     if grain.width() >= 7 {
@@ -208,15 +273,33 @@ pub fn parse_label(label: &str, grain: &Grain) -> Result<i64, E> {
     Ok(days_from_civil(year, month, day) * 86_400 + hour * 3_600)
 }
 
-/// Label of the period of `grain` that starts at `seconds` (which must be aligned).
+/// Label of the period of `grain` that starts at `seconds` (which must be aligned; for every
+/// type but hour buckets it is the period holding `seconds`, see `label_containing`).
 pub fn label_at(seconds: i64, grain: &Grain) -> String {
-    let (y, m, d) = civil_from_days(seconds.div_euclid(86_400));
+    let days = seconds.div_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
     let h = seconds.rem_euclid(86_400) / 3_600;
     match grain.kind {
         Kind::Year => format!("{y:04}"),
+        Kind::Quarter => format!("{y:04}-Q{}", (m - 1) / 3 + 1),
         Kind::Month => format!("{y:04}-{m:02}"),
+        Kind::Week => {
+            let (iy, w) = iso_week(days);
+            format!("{iy:04}-W{w:02}")
+        }
         Kind::Day => format!("{y:04}-{m:02}-{d:02}"),
         Kind::Hour => format!("{y:04}-{m:02}-{d:02}T{h:02}"),
+    }
+}
+
+/// Label of the period of `grain` that holds the instant `seconds`.
+pub fn label_containing(seconds: i64, grain: &Grain) -> String {
+    match grain.kind {
+        Kind::Hour => {
+            let step = 3_600 * grain.bucket.unwrap_or(1) as i64;
+            label_at(seconds - seconds.rem_euclid(step), grain)
+        }
+        _ => label_at(seconds, grain),
     }
 }
 
@@ -231,6 +314,8 @@ pub fn interval(label: &str, grain: &Grain) -> Result<(i64, i64), E> {
             let (y, m, _) = civil_from_days(start.div_euclid(86_400));
             let (ny, nm) = match grain.kind {
                 Kind::Year => (y + 1, 1),
+                Kind::Quarter if m >= 10 => (y + 1, 1),
+                Kind::Quarter => (y, m + 3),
                 _ if m == 12 => (y + 1, 1),
                 _ => (y, m + 1),
             };
@@ -269,21 +354,66 @@ pub fn relation(left: (&str, &Grain), right: (&str, &Grain)) -> Result<&'static 
     })
 }
 
-/// Rank of a grain from fine to coarse (hours by bucket size).
-fn rank(g: &Grain) -> u32 {
+/// Rank of a grain by period length, from short to long (hours by bucket size).
+pub(crate) fn rank(g: &Grain) -> u32 {
     match g.kind {
         Kind::Hour => g.bucket.unwrap_or(1),
         Kind::Day => 100,
+        Kind::Week => 150,
         Kind::Month => 200,
+        Kind::Quarter => 250,
         Kind::Year => 300,
     }
 }
 
-/// Whether every period of `fine` lies inside exactly one period of `coarse`.
+/// Whether every period of `fine` lies inside exactly one period of `coarse`: hour buckets in
+/// larger multiples, and hour -> day -> month -> quarter -> year, day -> week. A week does not
+/// nest in a month, quarter or year (it can straddle their boundaries).
 pub fn nests(fine: &Grain, coarse: &Grain) -> bool {
+    use Kind::*;
     match (fine.kind, coarse.kind) {
-        (Kind::Hour, Kind::Hour) => coarse.bucket.unwrap_or(1) % fine.bucket.unwrap_or(1) == 0,
+        (Hour, Hour) => coarse
+            .bucket
+            .unwrap_or(1)
+            .is_multiple_of(fine.bucket.unwrap_or(1)),
+        (Week, Week) => true,
+        (Week, _) => false,
+        (Hour | Day, Week) => true,
+        (_, Week) => false,
         _ => rank(fine) <= rank(coarse),
+    }
+}
+
+/// Whether a cube of `fine` periods can take the values of a cube of `coarse` periods in an ASOF
+/// join (`time_join := 'asof'`): `fine` nests in `coarse`, or `fine` is a week and `coarse` a
+/// longer type (each week takes the latest month, quarter or year starting at or before it).
+pub fn asof_nests(fine: &Grain, coarse: &Grain) -> bool {
+    nests(fine, coarse) || (fine.kind == Kind::Week && rank(fine) <= rank(coarse))
+}
+
+/// Whether `g` is one of the period types added by this engine (`week`, `quarter`), whose
+/// labels are not prefixes of the finer labels inside them.
+pub fn is_extension(g: &Grain) -> bool {
+    matches!(g.kind, Kind::Week | Kind::Quarter)
+}
+
+/// Why `fine` does not nest in `coarse`, for error messages.
+pub fn nest_error(fine: &Grain, coarse: &Grain) -> String {
+    if fine.kind == Kind::Week && matches!(coarse.kind, Kind::Month | Kind::Quarter | Kind::Year) {
+        format!(
+            "week periods do not nest in {} periods: an ISO week can straddle two {}s",
+            coarse.name(),
+            coarse.name()
+        )
+    } else {
+        format!(
+            "{} periods do not nest in {}{} periods",
+            fine.name(),
+            coarse.name(),
+            coarse
+                .bucket
+                .map_or(String::new(), |b| format!(" ({b}-hour)"))
+        )
     }
 }
 
@@ -291,20 +421,11 @@ pub fn nests(fine: &Grain, coarse: &Grain) -> bool {
 /// same grain or a coarser one that nests it (e.g. day -> month, 1-hour -> 4-hour buckets).
 pub fn rollup_label(label: &str, from: &Grain, to: &Grain) -> Result<String, E> {
     if !nests(from, to) {
-        return Err(format!(
-            "{} periods do not nest in {}{} periods",
-            from.name(),
-            to.name(),
-            to.bucket.map_or(String::new(), |b| format!(" ({b}-hour)"))
-        )
-        .into());
+        return Err(nest_error(from, to).into());
     }
     let start = parse_label(label, from)?;
     Ok(match to.kind {
-        Kind::Hour => {
-            let step = 3_600 * to.bucket.unwrap_or(1) as i64;
-            label_at(start - start.rem_euclid(step), to)
-        }
+        Kind::Hour | Kind::Week | Kind::Quarter => label_containing(start, to),
         _ => label[..to.width()].to_string(),
     })
 }
@@ -313,14 +434,16 @@ pub fn rollup_label(label: &str, from: &Grain, to: &Grain) -> Result<String, E> 
 /// labels are already valid). Day/month/year are prefixes; hour buckets floor the hour.
 pub fn rollup_sql(col: &str, from: &Grain, to: &Grain) -> Result<String, E> {
     if !nests(from, to) {
-        return Err(format!(
-            "{} periods do not nest in {} periods",
-            from.name(),
-            to.name()
-        )
-        .into());
+        return Err(nest_error(from, to).into());
     }
     Ok(match to.kind {
+        _ if to.kind == from.kind && to.kind != Kind::Hour => col.to_string(),
+        // ISO week of the day (an hour label starts with its day).
+        Kind::Week => format!("strftime(CAST(left({col}, 10) AS DATE), '%G-W%V')"),
+        // Quarter of the month (month, day and hour labels start with YYYY-MM).
+        Kind::Quarter => format!(
+            "(left({col}, 4) || '-Q' || CAST((CAST(substr({col}, 6, 2) AS INTEGER) + 2) // 3 AS VARCHAR))"
+        ),
         Kind::Hour if to.bucket == from.bucket => col.to_string(),
         Kind::Hour => {
             let b = to.bucket.unwrap_or(1);
@@ -333,8 +456,10 @@ pub fn rollup_sql(col: &str, from: &Grain, to: &Grain) -> Result<String, E> {
     })
 }
 
-/// The rule for rolling a field up in time: sum for COUNT and TOTAL, the declared mean, min
-/// or max for MEASUREMENT; CATEGORICAL cannot be rolled up.
+/// The rule for rolling a field up in time: sum for COUNT and TOTAL, the declared mean, min,
+/// max or sum for MEASUREMENT (sum: e.g. rainfall, mean in space but summed over days; an
+/// extension of geosquare-v2, whose time_rollup takes mean, min or max); CATEGORICAL cannot be
+/// rolled up.
 pub fn time_rule(semantics: &str, declared: Option<&str>) -> Result<&'static str, E> {
     match semantics.to_ascii_uppercase().as_str() {
         "COUNT" | "TOTAL" => Ok("sum"),
@@ -342,7 +467,10 @@ pub fn time_rule(semantics: &str, declared: Option<&str>) -> Result<&'static str
             Some("mean") => Ok("mean"),
             Some("min") => Ok("min"),
             Some("max") => Ok("max"),
-            _ => Err("MEASUREMENT needs a declared time_aggregation of mean, min or max".into()),
+            Some("sum") => Ok("sum"),
+            _ => {
+                Err("MEASUREMENT needs a declared time_aggregation of mean, min, max or sum".into())
+            }
         },
         other => Err(format!("{other} cannot be rolled up in time").into()),
     }
@@ -417,5 +545,97 @@ mod tests {
         assert!(rollup_label("2026-11-19T04", &h4, &g("hour", Some(6))).is_err());
         assert_eq!(time_rule("COUNT", None).unwrap(), "sum");
         assert!(time_rule("MEASUREMENT", None).is_err() && time_rule("CATEGORICAL", None).is_err());
+    }
+
+    #[test]
+    fn weeks_and_quarters() {
+        let (w, q, m, d, y) = (
+            g("week", None),
+            g("quarter", None),
+            g("month", None),
+            g("day", None),
+            g("year", None),
+        );
+        let day = |t: i64| label_at(t, &d);
+        // ISO weeks: 2026-W01 starts Monday 2025-12-29; 2020 has 53 weeks, 2021 52.
+        let (s, e) = interval("2026-W01", &w).unwrap();
+        assert_eq!((day(s), day(e)), ("2025-12-29".into(), "2026-01-05".into()));
+        assert!(parse_label("2020-W53", &w).is_ok() && parse_label("2021-W53", &w).is_err());
+        assert!(parse_label("2026-W00", &w).is_err() && parse_label("2026-w01", &w).is_err());
+        assert_eq!(
+            label_containing(parse_label("2021-01-03", &d).unwrap(), &w),
+            "2020-W53"
+        );
+        assert_eq!(
+            label_containing(parse_label("2024-12-30", &d).unwrap(), &w),
+            "2025-W01"
+        );
+        assert_eq!(next_label("2020-W53", &w).unwrap(), "2021-W01");
+        assert!(parse_label("0001-W01", &w).is_ok() && interval("9999-W52", &w).is_err());
+        // every day of 400 years: its week holds it and weeks follow each other
+        let mut t = parse_label("1999-12-27", &d).unwrap();
+        let mut prev = String::new();
+        while t < parse_label("2400-01-03", &d).unwrap() {
+            let l = label_containing(t, &w);
+            let (a, b) = interval(&l, &w).unwrap();
+            assert!(
+                a <= t && t < b && b - a == 7 * 86_400 && weekday(a / 86_400) == 0,
+                "{l}"
+            );
+            if l != prev {
+                if !prev.is_empty() {
+                    assert_eq!(next_label(&prev, &w).unwrap(), l);
+                    assert!(prev < l);
+                }
+                prev = l;
+            }
+            t += 86_400;
+        }
+        // quarters
+        let (s, e) = interval("2026-Q4", &q).unwrap();
+        assert_eq!((day(s), day(e)), ("2026-10-01".into(), "2027-01-01".into()));
+        assert!(
+            parse_label("2026-Q5", &q).is_err()
+                && parse_label("2026-Q0", &q).is_err()
+                && parse_label("2026-11", &q).is_err()
+        );
+        assert!(parse_label("2026-Q1", &m).is_err());
+        assert_eq!(next_label("2026-Q4", &q).unwrap(), "2027-Q1");
+        // nesting: month in quarter in year, day in week; a week nests in nothing coarser
+        assert!(nests(&m, &q) && nests(&q, &y) && nests(&d, &w) && nests(&g("hour", Some(4)), &w));
+        assert!(
+            !nests(&w, &m) && !nests(&w, &q) && !nests(&w, &y) && !nests(&q, &m) && !nests(&m, &w)
+        );
+        assert_eq!(rollup_label("2026-11-19", &d, &q).unwrap(), "2026-Q4");
+        assert_eq!(rollup_label("2026-11", &m, &q).unwrap(), "2026-Q4");
+        assert_eq!(rollup_label("2026-Q4", &q, &y).unwrap(), "2026");
+        assert_eq!(
+            rollup_label("2026-01-01T08", &g("hour", Some(4)), &w).unwrap(),
+            "2026-W01"
+        );
+        assert!(rollup_label("2026-W05", &w, &m)
+            .unwrap_err()
+            .to_string()
+            .contains("straddle"));
+        assert_eq!(
+            relation(("2026-W05", &w), ("2026-01", &m)).unwrap(),
+            "overlap"
+        );
+        assert_eq!(
+            relation(("2026-Q1", &q), ("2026-02", &m)).unwrap(),
+            "contains"
+        );
+        assert_eq!(
+            relation(("2026-W10", &w), ("2026-Q1", &q)).unwrap(),
+            "contained"
+        );
+        assert_eq!(
+            relation(("2026-W14", &w), ("2026-Q1", &q)).unwrap(),
+            "overlap"
+        );
+        assert_eq!(
+            relation(("2026-W15", &w), ("2026-Q1", &q)).unwrap(),
+            "disjoint"
+        );
     }
 }

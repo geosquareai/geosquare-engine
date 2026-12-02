@@ -7,7 +7,8 @@ Every SQL block below runs in `tests/test_docs_examples.py` (blocks starting wit
 Contents: [setup](#setup) · [sample data](#sample-data-in-the-three-layouts) ·
 [reading](#reading-a-whole-dataset) · [area queries](#area-queries-polygon-bbox-line-point) ·
 [aggregates](#aggregates-and-roll-ups) · [manual joins](#the-same-query-without-query_cell_dataset) ·
-[cells](#cell-lookups-and-neighbours) · [writing](#writing) · [Iceberg](#iceberg-snapshots-and-time-travel) ·
+[cells](#cell-lookups-and-neighbours) · [cell lists](#cell-lists-cells-and-v1_gids) ·
+[levels](#datasets-at-different-levels) · [writing](#writing) · [Iceberg](#iceberg-snapshots-and-time-travel) ·
 [S3 and HTTP](#s3-http-and-the-browser) · [performance](#choosing-a-layout-and-performance)
 
 ## Setup
@@ -41,10 +42,10 @@ SELECT * FROM write_cell_dataset('SELECT * FROM sample', '/data/pop_flat',
   layout := 'flat', value_semantics := 'COUNT', aggregation_rule := 'sum');
 
 SELECT * FROM write_cell_dataset('SELECT * FROM sample', '/data/pop_part',
-  layout := 'partitioned', partition_level := 7, value_semantics := 'COUNT', aggregation_rule := 'sum');
+  layout := 'partitioned', value_semantics := 'COUNT', aggregation_rule := 'sum');
 
 SELECT * FROM write_cell_dataset('SELECT * FROM sample', '/data/pop_ice',
-  layout := 'iceberg', partition_level := 7, value_semantics := 'COUNT', aggregation_rule := 'sum');
+  layout := 'iceberg', value_semantics := 'COUNT', aggregation_rule := 'sum');
 ```
 
 `write_cell_dataset` returns `(layout, path, files, rows)`. It sorts by `packed_id`, adds the
@@ -81,7 +82,7 @@ SELECT count(*) FROM iceberg_scan('/data/pop_ice');
 
 The cell manifest (value semantics, units, coverage) is in `manifest.json`, in every
 Parquet footer under `geosquare.manifest`, and for Iceberg in the table property of the
-same name:
+same name (an Iceberg table written with `embed_manifest := false` has it only there):
 
 ```sql
 SELECT value_fields FROM read_json('/data/pop_flat/manifest.json');
@@ -235,8 +236,9 @@ Several datasets over one area in one call: `query_cell_datasets([path, ...], ..
 the parameters of `query_cell_dataset` and returns one row per cell (or per `rollup_level`
 cell) with the value columns of every dataset. A column name that two datasets share is
 prefixed with the dataset folder (`pop_flat__population`); a cell missing from a dataset has
-0 in its columns (`fill_nulls := false` keeps NULL). Datasets at different levels need
-`rollup_level`.
+0 in its columns (`fill_nulls := false` keeps NULL). Datasets at different levels are joined
+at the finest level, or rolled up with `rollup_level` (see
+[datasets at different levels](#datasets-at-different-levels)).
 
 ```sql
 SELECT gid, pop_ice__population, pop_part__population, coverage_ratio
@@ -377,6 +379,87 @@ FROM polygon_to_cells('ID', v1_gid_to_geometry(lonlat_to_v1_gid(106.8272, -6.175
 LIMIT 5;
 ```
 
+## Cell lists: cells and v1_gids
+
+Instead of an area, `query_cell_dataset` and `query_cell_datasets` take the cells themselves:
+
+- `cells := [packed_id, ...]` (`BIGINT[]`, one level for the whole list): the rows of those
+  cells, in list order (first appearance; duplicates count once). Cells without data have no
+  row. No `coverage_ratio` is added; with `rollup_level` every listed cell counts fully.
+- `v1_gids := ['<v1 gid>', ...]` (`VARCHAR[]`, GeoSquare v1 gids of one length, in the
+  dataset's domain, or `domain_code`): each gid maps to the v2 cell holding its centre (as
+  `v1_gid_to_cell`). The result has **one row per distinct listed gid** (per period for a time
+  cube) in list order, a `v1_gid` column first and `v1_split` last. `v1_split` is the number of
+  listed gids that share the v2 cell; COUNT and TOTAL columns are divided by it (so the gids of
+  one v2 cell add up to the cell's value), other columns are copied. A gid whose cell has no
+  data keeps its row with NULL values (0 with `fill_nulls`, the default of several datasets).
+  A v1 gid coarser than the rows' level is refused (use its outline as a geometry);
+  `rollup_level` does not combine with `v1_gids`.
+
+Files are picked from the cells' partitions, so no bbox is needed, and the list does not go
+into the SQL text: lists of hundreds of thousands of cells work. Table functions take
+constants, so pass a long list as a prepared-statement parameter (`cells := $1`, `?` in Python,
+a `BIGINT[]` / `VARCHAR[]` value in `@duckdb/node-api`) or through `SET VARIABLE` and
+`getvariable(...)`.
+
+```sql
+-- the values of three cells, in this order
+SELECT gid, population
+FROM query_cell_dataset('/data/pop_ice',
+  cells := [point_to_cell('ID', 106.8272, -6.1754, 12).packed_id,
+            point_to_cell('ID', 106.8100, -6.2000, 12).packed_id,
+            point_to_cell('ID', 106.8456, -6.2088, 12).packed_id]);
+
+-- v1 gids straight from the caller, COUNT split over gids that share a v2 cell
+SET VARIABLE v1 = (SELECT list(gid_v1) FROM outlets_v1);
+SELECT v1_gid, gid, population, workers, v1_split
+FROM query_cell_dataset('/data/pop_ice', v1_gids := getvariable('v1'));
+
+-- several datasets for the same gids: one row per gid
+SELECT v1_gid, pop_flat__population, pop_part__population
+FROM query_cell_datasets(['/data/pop_flat', '/data/pop_part'], v1_gids := getvariable('v1'));
+```
+
+The same by hand (what `v1_gids` replaces):
+
+```sql
+WITH m AS (SELECT gid_v1, v1_gid_to_cell('ID', gid_v1, 12).packed_id AS packed_id FROM (SELECT DISTINCT gid_v1 FROM outlets_v1)),
+     n AS (SELECT packed_id, count(*) AS v1_split FROM m GROUP BY 1)
+SELECT m.gid_v1, d.population / n.v1_split AS population, n.v1_split
+FROM m JOIN n USING (packed_id) LEFT JOIN read_cell_dataset('/data/pop_ice') d USING (packed_id);
+```
+
+## Datasets at different levels
+
+Without `rollup_level`, `query_cell_datasets` returns rows at the **finest level** of its
+datasets (or at `downscale_level`). A coarser dataset is joined through each cell's ancestor:
+its COUNT and TOTAL columns are divided by the number of descendants of the ancestor at the
+rows' level (400 level-12 cells per level-9 cell), so they still add up; MEASUREMENT, RATE,
+DENSITY, ORDINAL and CATEGORICAL values are copied to every descendant. `downscale_rule :=
+'copy' | 'split'` (one word or `{"column": "copy"}`) changes that. `downscale_level := L` asks
+one dataset (or several) at a level finer than its own; `cells` at a finer level do the same.
+With `rollup_level` and a geometry each dataset is read at its own level and rolled up, as
+before.
+
+```sql
+SELECT * FROM write_cell_dataset(
+  'SELECT left(gid, 9) AS gid, sum(population) AS population, avg(workers) AS workers_mean FROM read_cell_dataset(''/data/pop_flat'') GROUP BY 1',
+  '/data/pop_1km_mixed', layout := 'flat', domain_code := 'ID',
+  value_semantics := '{"population": "COUNT", "workers_mean": "MEASUREMENT"}');
+
+-- 50 m rows: population of the 1 km dataset split over its 400 children, workers_mean copied
+SELECT gid, pop_flat__population, pop_1km_mixed__population, workers_mean, coverage_ratio
+FROM query_cell_datasets(['/data/pop_flat', '/data/pop_1km_mixed'],
+  geometry := 'POLYGON ((106.8227 -6.1799, 106.8317 -6.1799, 106.8317 -6.1709, 106.8227 -6.1709, 106.8227 -6.1799))')
+LIMIT 5;
+
+-- one 1 km dataset at 50 m, the population copied instead of split
+SELECT gid, population, workers_mean
+FROM query_cell_dataset('/data/pop_1km_mixed', bbox := [106.82, -6.18, 106.83, -6.17],
+  downscale_level := 12, downscale_rule := '{"population": "copy"}')
+LIMIT 5;
+```
+
 ## Writing
 
 The full guide (insert, update/upsert, delete, schema and partition changes) is
@@ -408,7 +491,7 @@ SELECT * FROM write_cell_dataset(
 
 -- a wide table (hundreds of value columns): keep manifest metrics to the id columns
 SELECT * FROM write_cell_dataset('SELECT * FROM sample', '/data/pop_wide',
-  layout := 'iceberg', partition_level := 7, column_metrics := 'key');
+  layout := 'iceberg', column_metrics := 'key');
 
 -- write from gid only (domain_code needed), at 1 km, from any query
 SELECT * FROM write_cell_dataset(
@@ -418,8 +501,10 @@ SELECT count(*), sum(population) FROM read_cell_dataset('/data/pop_1km');
 ```
 
 Options: `layout` (`flat` | `partitioned` | `iceberg`), `mode` (`create` | `overwrite` |
-`append`, append is Iceberg only), `partition_level` (default 5), `row_group_size`
-(default 8192), `identity` (`query` keeps gid, packed_id, x_idx, y_idx; `compact` keeps gid
+`append`, append is Iceberg only), `partition_level` (new table: 5, 100 km; level 5 or
+coarser: `level - 1`; an existing table keeps its own), `row_group_size`
+(new table: 131,072; an existing table keeps its stored value), `page_index` (default false),
+`identity` (`query` keeps gid, packed_id, x_idx, y_idx; `compact` keeps gid
 only), `value_semantics`, `aggregation_rule`, `fill_nulls` (default true), `column_metrics`
 (`auto` | `key` | `all`), `value_fields` / `coverage` / `source` / `notes`, and the `s3_*`
 options below.
@@ -427,9 +512,12 @@ options below.
 ## Iceberg snapshots and time travel
 
 Each write is a snapshot; the newest one is found through `metadata/version-hint.text`.
-`snapshot_id := <id>` or `as_of := <timestamp>` (the newest snapshot at or before it) reads
+`snapshot_id := <id>`, `as_of := <timestamp>` (the newest snapshot at or before it) or
+`snapshot_tag := '<tag>'` (see [snapshot tags](write-guide.md#snapshot-tags-iceberg)) reads
 an older snapshot in `read_cell_dataset`, `query_cell_dataset` and `query_cell_datasets`.
-Snapshots removed by `expire_snapshots` cannot be read any more.
+Snapshots removed by `expire_snapshots` cannot be read any more; tagged ones are never removed.
+`as_of` is the time of the write (Iceberg); the time a source published a value is
+`vintage_as_of` on cubes that keep vintages ([time-cube.md](time-cube.md#vintages-and-as-of-reads)).
 
 ```sql
 LOAD iceberg;
@@ -439,6 +527,11 @@ SELECT count(*) FROM query_cell_dataset('/data/pop_ice', bbox := [106.82, -6.18,
   as_of := now()::VARCHAR);
 
 SELECT sequence_number, snapshot_id, manifest_list FROM iceberg_snapshots('/data/pop_ice') ORDER BY sequence_number;
+
+-- name the first snapshot, list the snapshots with their tags, read by tag
+SELECT * FROM tag_cell_dataset('/data/pop_ice', tag := 'first', snapshot_id := getvariable('first_id'));
+SELECT snapshot_id, committed_at, operation, total_records, tags FROM cell_dataset_snapshots('/data/pop_ice');
+SELECT count(*), sum(population) FROM read_cell_dataset('/data/pop_ice', snapshot_tag := 'first');
 
 -- read an older snapshot by its metadata file (table functions take constants, so pass
 -- the path through a variable or write it out)
@@ -472,7 +565,7 @@ GROUP BY 1 ORDER BY 1;
 
 -- not run in tests: write to S3 (keys from the secret's provider chain or AWS_* variables)
 SELECT * FROM write_cell_dataset('SELECT * FROM sample', 's3://my-bucket/prefix/pop',
-  layout := 'iceberg', partition_level := 7, s3_region := 'ap-southeast-3');
+  layout := 'iceberg', s3_region := 'ap-southeast-3');
 
 -- not run in tests: over plain HTTP(S) (CDN, static host): no listing, so the writer's
 -- index files are used (gid_prefixes.json, metadata/version-hint.text)
@@ -507,3 +600,36 @@ table, for a 1 km² area in Jakarta:
 So use a finer partition level for wide tables, a coarser one for narrow tables (few
 columns keep footers small, and fewer files mean fewer requests), and `column_metrics :=
 'key'` when there are more than about 100 columns.
+
+### Remote reads
+
+A planned read (`query_cell_dataset`, `query_cell_datasets`) of Iceberg data over S3/HTTP:
+
+- opens the datasets of one call and reads their manifest lists and manifests in parallel;
+- warms DuckDB's external file cache before the query runs, in parallel
+  (`GEOSQUARE_V2_PREFETCH_THREADS`, default 16): planned data files up to
+  `GEOSQUARE_V2_WHOLE_FILE_BYTES` (default 1 MiB, 0 turns prefetching off) are fetched whole
+  with one GET; on DuckDB before 2.0, which reads every column chunk with its own request, a
+  query that reads at least half of the columns fetches files up to
+  `GEOSQUARE_V2_WHOLE_FILE_WIDE_BYTES` (default 16 MiB) whole too; other files get only their
+  footer. Needs `enable_external_file_cache` (default on, DuckDB 1.3+); files already in the
+  cache are skipped;
+- returns area rows sorted by `packed_id` (cell lists in list order). The sort also lets DuckDB
+  scan files and row groups in parallel: a streamed result that keeps insertion order is
+  filled by one thread, which made the scan of a large file read its row groups one after
+  another.
+
+Measured on the production tables from far outside the region (cold, same rows and checksums
+before and after):
+
+| Query | DuckDB | before | after |
+|---|---|---|---|
+| people_vlatest, all 228 columns, 25 km² Jakarta (one 6.9 MB file) | 2.0.0 | 7.4 s, 19 requests | 4.1 s, 20 requests |
+| same | 1.4.5 | 35.0 s, 1,153 requests | 6.5 s, 8 requests |
+| people + demography + hazard, 1 km² Jakarta | 2.0.0 | 7.2 s | 4.9 s |
+| same | 1.4.5 | 48.7 s, 863 requests | 9.8 s, 30 requests |
+| people, 1 or 30 columns, 1 km² or 25 km² | 2.0.0 | 2.0 to 2.4 s | unchanged |
+
+Bytes are unchanged on 2.0 (its reader already merges column chunks and reads small files
+whole); on 1.4.5 whole-file reads add up to 60 % bytes on multi-table queries. Warm queries
+(cache in process) are bound by one HEAD request per file open (DuckDB validates its cache).

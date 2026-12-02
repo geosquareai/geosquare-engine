@@ -148,6 +148,10 @@ pub fn plan_validate(p: &Params) -> Result<Plan, E> {
     let Some(m) = src.manifest.clone() else {
         return Err(format!("{root} has no cell manifest; nothing to validate against").into());
     };
+    if crate::compact_store::is_compact(Some(&m)) {
+        let checks = crate::compact_store::checks(&lease, &root, &m)?;
+        return Ok(checks_plan(&checks));
+    }
     let code = m
         .get("domain_code")
         .and_then(Json::as_str)
@@ -178,7 +182,11 @@ pub fn plan_validate(p: &Params) -> Result<Plan, E> {
         .flatten()
         .filter_map(|f| f.get("name").and_then(Json::as_str).map(str::to_string))
         .collect();
-    let from = format!("read_cell_dataset({})", lit(&root));
+    // whole cube: every period and every vintage, not the latest only
+    let from = format!(
+        "read_cell_dataset({}, period := 'all', vintage := 'all')",
+        lit(&root)
+    );
     let cols: Vec<String> = sql::query_text_on(
         &lease,
         &format!("SELECT column_name FROM (DESCRIBE SELECT * FROM {from})"),
@@ -188,11 +196,19 @@ pub fn plan_validate(p: &Params) -> Result<Plan, E> {
     .collect();
     // A time cube: one row per (cell, period), periods of one type inside the declared range.
     let grain = crate::timequery::grain_of(Some(&m)).ok().flatten();
-    let identity: &[&str] = if grain.is_some() {
-        &["gid", "packed_id", "x_idx", "y_idx", "period"]
+    let bounds = grain.is_some() && crate::timequery::has_bounds(Some(&m));
+    let vintages = grain.is_some() && crate::timequery::keeps_vintages(Some(&m));
+    let mut identity: Vec<&str> = if grain.is_some() {
+        vec!["gid", "packed_id", "x_idx", "y_idx", "period"]
     } else {
-        &["gid", "packed_id", "x_idx", "y_idx"]
+        vec!["gid", "packed_id", "x_idx", "y_idx"]
     };
+    if bounds {
+        identity.extend(crate::timequery::BOUND_COLUMNS);
+    }
+    if vintages {
+        identity.extend(crate::timequery::VINTAGE_COLUMNS);
+    }
     let missing: Vec<&String> = fields.iter().filter(|f| !cols.contains(f)).collect();
     let extra: Vec<&String> = cols
         .iter()
@@ -290,7 +306,11 @@ pub fn plan_validate(p: &Params) -> Result<Plan, E> {
                 _ => String::new(),
             };
             (
-                format!("({key}, period)"),
+                if vintages && has("vintage_date") {
+                    format!("({key}, period, vintage_date)")
+                } else {
+                    format!("({key}, period)")
+                },
                 format!(
                     "count(*) FILTER (WHERE period IS NULL OR NOT period_valid(period, {}){range})",
                     lit(&g.spec())
@@ -325,11 +345,58 @@ pub fn plan_validate(p: &Params) -> Result<Plan, E> {
         ),
     ));
     if let Some(g) = &grain {
+        let what = if vintages {
+            "(cell, period, vintage_date)"
+        } else {
+            "(cell, period)"
+        };
         checks.push((
             "unique_cell_periods".into(),
             distinct == rows && null_ids == 0,
-            format!("{distinct} distinct (cell, period) of {rows}; {null_ids} without id"),
+            format!("{distinct} distinct {what} of {rows}; {null_ids} without id"),
         ));
+        // Opt-in time columns: bounds derived from period, knowledge time complete and
+        // is_revision true exactly for the vintages after the oldest of their cell and period.
+        if bounds {
+            let bad = if has("period_start") && has("period_end") {
+                count(&lease, &format!(
+                    "SELECT count(*) FILTER (WHERE period_start IS DISTINCT FROM period_interval(period, {0}).start \
+                     OR period_end IS DISTINCT FROM period_interval(period, {0}).end) FROM {from} WHERE period_valid(period, {0})",
+                    lit(&g.spec())
+                ))?
+            } else {
+                -1
+            };
+            checks.push((
+                "period_bounds".into(),
+                bad == 0,
+                if bad < 0 {
+                    "the data has no period_start / period_end columns".into()
+                } else {
+                    format!("{bad} rows whose period_start / period_end differ from their period")
+                },
+            ));
+        }
+        if vintages {
+            let bad = if crate::timequery::VINTAGE_COLUMNS.iter().all(|c| has(c)) {
+                count(&lease, &format!(
+                    "SELECT count(*) FILTER (WHERE vintage_date IS NULL OR ingested_at IS NULL \
+                     OR is_revision IS DISTINCT FROM (vintage_date > first_vintage)) FROM \
+                     (SELECT *, min(vintage_date) OVER (PARTITION BY {key}, period) AS first_vintage FROM {from})"
+                ))?
+            } else {
+                -1
+            };
+            checks.push((
+                "vintages".into(),
+                bad == 0,
+                if bad < 0 {
+                    "the data has no vintage_date / ingested_at / is_revision columns".into()
+                } else {
+                    format!("{bad} rows without vintage_date or ingested_at, or with is_revision not true exactly after the first vintage")
+                },
+            ));
+        }
         checks.push((
             "periods".into(),
             has("period") && bad_periods == 0,
@@ -400,32 +467,54 @@ pub fn plan_validate(p: &Params) -> Result<Plan, E> {
     Ok(checks_plan(&checks))
 }
 
+fn count(lease: &crate::sql::Lease, q: &str) -> Result<i64, E> {
+    Ok(sql::query_text_on(lease, q)?
+        .into_iter()
+        .next()
+        .and_then(|r| r.into_iter().next().flatten())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0))
+}
+
 /// The time fields of a cell_time_values manifest (geosquare-v2 docs/time-cube.md section 6).
 fn time_manifest_check(m: &Json) -> (bool, String) {
     use crate::timecube::{parse_label, Grain};
     let s = |k: &str| m.get(k).and_then(Json::as_str);
     let mut bad = Vec::new();
-    match Grain::new(s("period_type").unwrap_or(""), m.get("bucket_hours").and_then(Json::as_i64)) {
+    match Grain::new(
+        s("period_type").unwrap_or(""),
+        m.get("bucket_hours").and_then(Json::as_i64),
+    ) {
         Err(e) => bad.push(e.to_string()),
         Ok(g) => match (
             parse_label(s("period_start").unwrap_or(""), &g),
             parse_label(s("period_end").unwrap_or(""), &g),
         ) {
             (Ok(a), Ok(b)) if a < b => {}
-            (Ok(_), Ok(_)) => bad.push("period_start must be before period_end (half-open, not empty)".into()),
+            (Ok(_), Ok(_)) => {
+                bad.push("period_start must be before period_end (half-open, not empty)".into())
+            }
             (a, b) => bad.extend(a.err().into_iter().chain(b.err()).map(|e| e.to_string())),
         },
     }
     if s("timezone") != Some("UTC") {
         bad.push("timezone must be UTC".into());
     }
+    // A cube that keeps vintages is keyed and sorted on (gid, period, vintage_date).
+    let key = if crate::timequery::keeps_vintages(Some(m)) {
+        serde_json::json!(["gid", "period", "vintage_date"])
+    } else {
+        serde_json::json!(["gid", "period"])
+    };
     if m.pointer("/identity/unique_gid") != Some(&Json::Bool(false))
-        || m.pointer("/identity/unique_key") != Some(&serde_json::json!(["gid", "period"]))
+        || m.pointer("/identity/unique_key") != Some(&key)
     {
-        bad.push("identity must have unique_gid false and unique_key [gid, period]".into());
+        bad.push(format!(
+            "identity must have unique_gid false and unique_key {key}"
+        ));
     }
-    if m.pointer("/storage/sorted_by") != Some(&serde_json::json!(["gid", "period"])) {
-        bad.push("storage.sorted_by must be [gid, period]".into());
+    if m.pointer("/storage/sorted_by") != Some(&key) {
+        bad.push(format!("storage.sorted_by must be {key}"));
     }
     let period_field = m
         .get("value_fields")
@@ -437,7 +526,10 @@ fn time_manifest_check(m: &Json) -> (bool, String) {
         bad.push("period is reserved and cannot be a value field".into());
     }
     if bad.is_empty() {
-        (true, "period type, range, timezone, identity and sort order are valid".into())
+        (
+            true,
+            "period type, range, timezone, identity and sort order are valid".into(),
+        )
     } else {
         (false, bad.join("; "))
     }
@@ -513,7 +605,11 @@ pub fn plan_stats(p: &Params) -> Result<Plan, E> {
     if fields.is_empty() {
         return Err("cell_dataset_stats needs the value columns of the cell manifest".into());
     }
-    let from = format!("read_cell_dataset({})", lit(&root));
+    // whole cube: every period and every stored vintage (as the Iceberg manifest metrics count them)
+    let from = format!(
+        "read_cell_dataset({}, period := 'all', vintage := 'all')",
+        lit(&root)
+    );
     let scan = |names: &[&(String, String)]| -> Result<HashMap<String, ScanStats>, E> {
         if names.is_empty() {
             return Ok(HashMap::new());

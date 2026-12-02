@@ -33,8 +33,9 @@ export interface SummaryOptions {
 export interface WriteOptions {
   layout: 'flat' | 'partitioned' | 'iceberg';
   mode?: 'create' | 'overwrite' | 'append';
-  /** Level partisi (5 = 100 km, 6 = 50 km, 7 = 10 km); tabel lebar → 7. */
+  /** Level partisi (5 = 100 km, 6 = 50 km, 7 = 10 km); kosong = bawaan ekstensi (5; tabel lama tetap). */
   partitionLevel?: number;
+  /** Baris per row group; kosong = bawaan ekstensi (131.072; tabel lama tetap). */
   rowGroupSize?: number;
   valueSemantics?: string | Record<string, string>;
   aggregationRule?: string | Record<string, string>;

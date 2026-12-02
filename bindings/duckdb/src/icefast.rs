@@ -28,6 +28,8 @@ pub struct DataFile {
     pub bounds: Option<(i64, i64)>,
     /// `period` lower/upper bounds (time cubes).
     pub period: Option<(String, String)>,
+    /// `file_size_in_bytes` from the manifest (decides whole-file prefetch).
+    pub size: Option<i64>,
 }
 
 /// Whether file `f` can hold a period of `range` (no bounds: it can).
@@ -81,7 +83,7 @@ impl Table {
         lease: &Lease,
         packed: &[i64],
         period: Option<&PeriodRange>,
-    ) -> Result<Option<Vec<String>>, E> {
+    ) -> Result<Option<Vec<DataFile>>, E> {
         if packed.is_empty() {
             return Ok(Some(Vec::new()));
         }
@@ -93,7 +95,7 @@ impl Table {
                 .or_insert_with(|| partition_values(packed, w))
                 .clone()
         };
-        let mut out = Vec::new();
+        let mut wanted = Vec::new();
         for m in &self.manifests {
             if let (Some((_, w)), Some((a, b))) = (&m.spec, m.range) {
                 let pv = parts(*w);
@@ -102,7 +104,11 @@ impl Table {
                     continue; // no query partition in this manifest's range
                 }
             }
-            let Some(files) = manifest_files(lease, self, m)? else {
+            wanted.push(m);
+        }
+        let mut out = Vec::new();
+        for files in manifests_files(lease, self, &wanted)? {
+            let Some(files) = files else {
                 return Ok(None);
             };
             for f in files.iter() {
@@ -115,9 +121,23 @@ impl Table {
                     None => true,
                 };
                 if in_part && in_bounds && in_period(f, period) {
-                    out.push(f.path.clone());
+                    out.push(f.clone());
                 }
             }
+        }
+        Ok(Some(out))
+    }
+
+    /// Every live data file of the snapshot with its bounds and size, or None when a manifest
+    /// needs iceberg_scan.
+    pub fn data_files(&self, lease: &Lease) -> Result<Option<Vec<DataFile>>, E> {
+        let mut out = Vec::new();
+        let all: Vec<&Manifest> = self.manifests.iter().collect();
+        for files in manifests_files(lease, self, &all)? {
+            let Some(files) = files else {
+                return Ok(None);
+            };
+            out.extend(files.iter().cloned());
         }
         Ok(Some(out))
     }
@@ -129,8 +149,9 @@ impl Table {
         period: Option<&PeriodRange>,
     ) -> Result<Option<Vec<String>>, E> {
         let mut out = Vec::new();
-        for m in &self.manifests {
-            let Some(files) = manifest_files(lease, self, m)? else {
+        let all: Vec<&Manifest> = self.manifests.iter().collect();
+        for files in manifests_files(lease, self, &all)? {
+            let Some(files) = files else {
                 return Ok(None);
             };
             out.extend(
@@ -431,6 +452,30 @@ impl Table {
     }
 }
 
+/// Live data files of several manifests, in order. Manifests not in the cache yet are read in
+/// parallel on free pool connections (each is one sequential round trip otherwise).
+fn manifests_files(
+    lease: &Lease,
+    t: &Table,
+    ms: &[&Manifest],
+) -> Result<Vec<Option<Arc<Vec<DataFile>>>>, E> {
+    let missing: Vec<&Manifest> = {
+        let cache = manifests().lock().unwrap();
+        ms.iter()
+            .filter(|m| !cache.contains_key(&m.path))
+            .copied()
+            .collect()
+    };
+    if missing.len() > 1 {
+        sql::par_best(lease, missing, 16, |l, m| {
+            let parsed = parse_manifest(l, t, m)?.map(Arc::new);
+            manifests().lock().unwrap().insert(m.path.clone(), parsed);
+            Ok(())
+        })?;
+    }
+    ms.iter().map(|m| manifest_files(lease, t, m)).collect()
+}
+
 /// Live data files of one manifest (cached by path), or None if it needs iceberg_scan.
 fn manifest_files(lease: &Lease, t: &Table, m: &Manifest) -> Result<Option<Arc<Vec<DataFile>>>, E> {
     if let Some(hit) = manifests().lock().unwrap().get(&m.path) {
@@ -506,6 +551,7 @@ fn parse_manifest(lease: &Lease, t: &Table, m: &Manifest) -> Result<Option<Vec<D
             partition,
             bounds,
             period,
+            size: df.get("file_size_in_bytes").and_then(D::long),
         });
     }
     Ok(Some(files))
