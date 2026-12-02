@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.1 (DuckDB extension `geosquare_v2`)
+
+### Changed
+
+- Several datasets in one `query_cell_dataset([...])` / `query_cell_datasets` without period
+  parameters (`period`, `period_from`, `period_to`, `time_rollup`) join on the cell alone:
+  every time cube reads its own default period (stored `default_period`, else its latest) and
+  the result has one row per cell (`time_join := 'latest'`, the new default in that case). The
+  period each cube took is in `<table>__period`; with two or more cubes there is no `period`
+  column. Before, the cubes joined on equal period labels, so cubes whose latest periods differ
+  (a 2023 cube next to a 2024 cube) gave one row per cell and period with the other cube's
+  columns empty.
+- `time_join := 'exact'` gives the 0.4.0 rows. With a period parameter the default stays
+  `exact`; `time_join := 'latest'` with a period parameter is refused.
+- One time cube (with or without static datasets) and single-dataset reads are unchanged.
+
 ## 0.4.0 (DuckDB extension `geosquare_v2`)
 
 Published 2026-12-01 to `https://geosquare-static.s3.ap-southeast-3.amazonaws.com/geosquare-v2`

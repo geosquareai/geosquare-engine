@@ -214,13 +214,29 @@ ORDER BY gid, period;
 
 ## Several datasets
 
-`query_cell_dataset([...])` joins time cubes on (cell, period) and datasets without periods
-on the cell alone, so a static value repeats for every period. Period parameters apply to
-the time cubes. Without period parameters every cube returns its own default period (stored
-`default_period`, else its latest), so a yearly and a monthly cube each give their own period
-and, with the default join, their rows do not meet (different labels never match). An
-explicit label applies to every cube as written: a coarser label (`'2026'`) selects every
-period inside it, a label finer than a cube's periods is refused for that cube.
+Without period parameters (`period`, `period_from`, `period_to`, `time_rollup`) every time cube
+reads its own default period (stored `default_period`, else its latest) and
+`query_cell_dataset([...])` joins the datasets on the cell alone (`time_join := 'latest'`, the
+default then, since 0.4.1): one row per cell, a yearly cube's latest year next to a monthly
+cube's latest month, and the period each cube took in `<table>__period` (no `period` column
+when two or more cubes are joined; a single cube keeps its `period` column). Older periods are
+not read, so a higher value in an earlier year never replaces the latest one.
+
+```sql
+-- latest population year, latest POI month and a static hazard index, one row per 1 km cell
+SELECT gid, population, shops, hazard, population__period, poi__period
+FROM query_cell_dataset(['/data/population', '/data/poi', '/data/hazard'],
+  geometry := 'POLYGON ((106.79 -6.23, 106.80 -6.23, 106.80 -6.22, 106.79 -6.22, 106.79 -6.23))',
+  rollup_level := 9);
+```
+
+With period parameters `query_cell_dataset([...])` joins time cubes on (cell, period)
+(`time_join := 'exact'`, the default then) and datasets without periods on the cell alone, so a
+static value repeats for every period. Period parameters apply to the time cubes. An explicit
+label applies to every cube as written: a coarser label (`'2026'`) selects every period inside
+it, a label finer than a cube's periods is refused for that cube. `time_join := 'exact'` without
+period parameters gives the 0.4.0 rows: each cube its own default period, joined on equal labels
+(different labels never meet). `time_join := 'latest'` with a period parameter is refused.
 
 `time_join := 'asof'` joins cubes of different period types: the cubes of the finest period
 type join on equal labels, and each coarser cube gives every row the value of its latest

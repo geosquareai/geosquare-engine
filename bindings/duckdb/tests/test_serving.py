@@ -317,8 +317,14 @@ same_rows(got, time_oracle("2025-12-30", "2026-01-02", "'2025'"), "daily 5 km + 
 # defaults: the latest day of rain, the latest year of pop_year (2025, ASOF for a 2026 day)
 got = q(f"SELECT packed_id, period, rain_mm, people, pop_y FROM query_cell_datasets({T3}, geometry := ?, time_join := 'asof')", [TQ])
 same_rows(got, time_oracle("2026-01-03", "2026-01-04", "'2025'"), "latest periods")
-# the default exact join (as before): each cube its latest period, labels never equal -> own rows
-got = q(f"SELECT period, count(*), count(rain_mm), count(pop_y) FILTER (WHERE pop_y > 0) FROM query_cell_datasets({T3}, geometry := ?, fill_nulls := false) GROUP BY 1 ORDER BY 1", [TQ])
+# the default without period parameters (time_join := 'latest', 0.4.1): each cube its latest period,
+# joined on the cell alone -> one row per cell, the same values as the ASOF join of the latest periods
+got = q(f"SELECT packed_id, rain8__period, rain_mm, people, pop_y, pop_year__period FROM query_cell_datasets({T3}, geometry := ?) ORDER BY 1", [TQ])
+assert {(r[1], r[5]) for r in got} == {("2026-01-03", "2025")}, {(r[1], r[5]) for r in got}
+same_rows([(r[0], r[2], r[3], r[4]) for r in got],
+          [(r[0], r[2], r[3], r[4]) for r in time_oracle("2026-01-03", "2026-01-04", "'2025'")], "latest join")
+# time_join := 'exact' without periods (the 0.4.0 default): labels never equal -> own rows
+got = q(f"SELECT period, count(*), count(rain_mm), count(pop_y) FILTER (WHERE pop_y > 0) FROM query_cell_datasets({T3}, geometry := ?, fill_nulls := false, time_join := 'exact') GROUP BY 1 ORDER BY 1", [TQ])
 assert [r[0] for r in got] == ["2025", "2026-01-03"] and got[0][2] == 0 and got[1][3] == 0, got
 fails(f"SELECT * FROM query_cell_datasets({T3}, geometry := ?, period := '2026-01-01')", [TQ], "finer")
 # a monthly roll-up: rain summed in time (stored time_aggregation sum)
@@ -391,7 +397,8 @@ same_rows(q(f"SELECT packed_id, pop_y FROM read_cell_dataset('{Y}')"), q(f"SELEC
 assert q(f"SELECT count(DISTINCT period) FROM read_cell_dataset('{Y}', period := 'all')") == [(2,)]
 assert q(f"SELECT DISTINCT period FROM query_cell_dataset('{Y}', geometry := ?)", [TQ]) == [("2024",)]
 # each cube its own default in one call (no period): rain its latest day, pop_year its 2024
-assert [r[0] for r in q(f"SELECT DISTINCT period FROM query_cell_datasets(['{R}', '{Y}'], geometry := ?) ORDER BY 1", [TQ])] == ["2024", "2026-01-03"]
+assert q(f"SELECT DISTINCT rain8__period, pop_year__period FROM query_cell_datasets(['{R}', '{Y}'], geometry := ?)", [TQ]) == [("2026-01-03", "2024")]
+assert [r[0] for r in q(f"SELECT DISTINCT period FROM query_cell_datasets(['{R}', '{Y}'], geometry := ?, time_join := 'exact') ORDER BY 1", [TQ])] == ["2024", "2026-01-03"]
 fails(f"SELECT * FROM update_cell_metadata('{Y}', default_period := '2026')", match="outside")
 fails(f"SELECT * FROM update_cell_metadata('{Y}', default_period := '2025-01')", match="default_period")
 fails(f"SELECT * FROM update_cell_metadata('{P}', default_period := '2025')", match="time cubes")

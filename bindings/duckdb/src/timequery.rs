@@ -247,17 +247,50 @@ pub fn parse(p: &Params, manifest: Option<&Json>, static_ok: bool) -> Result<Opt
     parse_inner(p, manifest, static_ok, false)
 }
 
-/// `time_join := 'exact'` (default: cubes join on equal period labels) or `'asof'`.
-pub fn asof_join(p: &Params) -> Result<bool, E> {
+/// How several datasets in one query join in time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeJoin {
+    /// Time cubes join on (cell, period), equal labels.
+    Exact,
+    /// The finest cubes join on equal labels; coarser cubes join ASOF.
+    Asof,
+    /// Every cube reads its own default period (stored `default_period`, else its latest) and
+    /// the datasets join on the cell alone: one row per cell.
+    Latest,
+}
+
+/// The period parameters that select periods; with any of them the default join is `exact`.
+const PERIOD_SELECTORS: [&str; 4] = ["period", "period_from", "period_to", "time_rollup"];
+
+/// `time_join := 'latest' | 'exact' | 'asof'`. Default: `'latest'` when the query passes no
+/// period parameter (`period`, `period_from`, `period_to`, `time_rollup`), else `'exact'`.
+/// `'latest'` with a period parameter is refused (it would read one period of each cube, which
+/// `'exact'` or `'asof'` already do).
+pub fn time_join(p: &Params) -> Result<TimeJoin, E> {
+    let selects = PERIOD_SELECTORS.iter().any(|k| p.get(k).is_some());
     match p
         .text("time_join")
         .map(|t| t.to_ascii_lowercase())
         .as_deref()
     {
-        None | Some("exact") => Ok(false),
-        Some("asof") => Ok(true),
-        Some(o) => Err(format!("time_join must be 'exact' or 'asof'; received {o:?}").into()),
+        None if selects => Ok(TimeJoin::Exact),
+        None => Ok(TimeJoin::Latest),
+        Some("exact") => Ok(TimeJoin::Exact),
+        Some("asof") => Ok(TimeJoin::Asof),
+        Some("latest") if selects => Err(
+            "time_join := 'latest' reads each cube's own default period: drop period, period_from, period_to and time_rollup, or use time_join := 'exact' or 'asof'"
+                .into(),
+        ),
+        Some("latest") => Ok(TimeJoin::Latest),
+        Some(o) => Err(
+            format!("time_join must be 'latest', 'exact' or 'asof'; received {o:?}").into(),
+        ),
     }
+}
+
+/// `time_join := 'asof'`.
+pub fn asof_join(p: &Params) -> Result<bool, E> {
+    Ok(time_join(p)? == TimeJoin::Asof)
 }
 
 /// The cube's stored default period (`default_period` in the manifest), checked.

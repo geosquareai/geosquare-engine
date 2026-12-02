@@ -370,8 +370,11 @@ drops old Iceberg snapshots and deletes the files only they used (see
 datasets over one area and joins them per cell (same parameters as `query_cell_dataset`, plus `fill_nulls`).
 Datasets at different levels give rows at the finest level (or `downscale_level`): a coarser
 dataset joins through each cell's ancestor, COUNT/TOTAL split over the descendants and other
-semantics copied (`downscale_rule := 'copy' | 'split'`). Time cubes of different period types
-join ASOF with `time_join := 'asof'`. See
+semantics copied (`downscale_rule := 'copy' | 'split'`). Without period parameters every time
+cube reads its own latest period (stored `default_period`, else the latest) and the datasets join
+on the cell alone: one row per cell, the period of each cube in `<table>__period`
+(`time_join := 'latest'`, since 0.4.1). With period parameters time cubes join on equal labels
+(`time_join := 'exact'`), or ASOF across period types with `time_join := 'asof'`. See
 [docs/query-examples.md](docs/query-examples.md#datasets-at-different-levels).
 
 Instead of an area, `query_cell_dataset` / `query_cell_datasets` take `cells := [packed_id, ...]`
@@ -592,6 +595,15 @@ Beberapa nama fungsi berbeda dari binding Python/Wasm karena bentrok dengan Duck
 `decode` → `gid_to_canonical`, `unpack` → `packed_to_gid` / `unpack_int64`, `version` → `geosquare_engine_version`);
 daftarnya di bagian "Names compared with the Python and Wasm bindings".
 Batasan dan cara uji ada di bagian Limits dan Tests di atas.
+
+### 0.4.1
+
+Beberapa dataset dalam satu `query_cell_dataset([...])` tanpa parameter periode kini digabung per
+sel saja: setiap time cube membaca periode terbarunya sendiri (atau `default_period` yang
+disimpan), hasilnya satu baris per sel, periode tiap cube di kolom `<tabel>__period`
+(`time_join := 'latest'`, default bila tidak ada `period`, `period_from`, `period_to`,
+`time_rollup`). Dengan parameter periode perilakunya sama seperti 0.4.0 (`'exact'`); perilaku lama
+tanpa periode tetap bisa dengan `time_join := 'exact'`.
 
 ### 0.4.0
 

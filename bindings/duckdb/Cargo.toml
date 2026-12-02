@@ -1,6 +1,6 @@
 [package]
 name = "geosquare-duckdb"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 license = "Apache-2.0"
 description = "DuckDB extension (C API, loadable) for the GeoSquare V2 grid core, spec 2.0."

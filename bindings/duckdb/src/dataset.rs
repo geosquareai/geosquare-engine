@@ -1199,8 +1199,11 @@ fn par_plan<T: Send, R: Send>(
 /// (no cell list, no downscale_level) each dataset is read at its own level and rolled up, as
 /// before.
 ///
-/// Periods: time cubes join on (cell, period), equal labels (`time_join := 'exact'`, default);
-/// datasets without periods repeat for every period. With `time_join := 'asof'` only the cubes of
+/// Periods: without period parameters (`time_join := 'latest'`, the default then) every cube
+/// reads its own default period (stored `default_period`, else its latest) and the datasets join
+/// on the cell alone: one row per cell, each cube's period in `<table>__period`. With period
+/// parameters time cubes join on (cell, period), equal labels (`time_join := 'exact'`, the
+/// default then); datasets without periods repeat for every period. With `time_join := 'asof'` only the cubes of
 /// the finest period type join on equal labels, and a coarser cube (a yearly cube next to a
 /// daily one) gives each row the value of its latest selected period that starts at or before
 /// the row's period (the period containing it when there is one).
@@ -1221,7 +1224,8 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
     if rollup && matches!(input, KeyInput::V1(_)) {
         return Err("rollup_level does not combine with v1_gids (one row per v1 gid); roll up the v2 cells with cells := [...] instead".into());
     }
-    let asof_join = crate::timequery::asof_join(p)?;
+    let time_join = crate::timequery::time_join(p)?;
+    let asof_join = time_join == crate::timequery::TimeJoin::Asof;
     let mut opened = par_plan(paths.clone(), |path| open_dataset(p, &path))?;
     // time_join := 'asof': cubes coarser than the finest period type of the query join ASOF.
     let out: Vec<Option<crate::timecube::Grain>> = opened
@@ -1341,6 +1345,11 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
     // join then compares period starts.
     let by_start = asof_join && grains.iter().flatten().any(crate::timecube::is_extension);
     let timed: Vec<bool> = grains.iter().map(Option::is_some).collect();
+    // time_join := 'latest' (default without period parameters): with two or more time cubes
+    // each keeps its own default period and they join on the cell alone. With one cube the
+    // exact join gives the same rows, so its output (a `period` column) stays as before.
+    let latest =
+        time_join == crate::timequery::TimeJoin::Latest && timed.iter().filter(|t| **t).count() > 1;
     // Default (time_join := 'exact'): every cube joins on equal period labels, as before.
     let coarse: Vec<bool> = grains
         .iter()
@@ -1360,7 +1369,7 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
         .filter(|i| timed[**i])
         .map(|i| format!("t{i}.period"))
         .collect();
-    let any_timed = !base_periods.is_empty();
+    let any_timed = !base_periods.is_empty() && !latest;
     let mut select = vec![
         format!("{} AS packed_id", base_col("packed_id")),
         format!("{} AS gid", base_col("gid")),
@@ -1426,6 +1435,12 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
             select.push(format!("t{i}.{} AS {}", sql::ident(c), sql::ident(&out)));
         }
     }
+    if latest {
+        // The period each cube took, per cube (labels differ between cubes).
+        for (i, alias) in aliases.iter().enumerate().filter(|(i, _)| timed[*i]) {
+            select.push(format!("t{i}.period AS {}", sql::ident(&format!("{alias}__period"))));
+        }
+    }
     if rollup {
         let items: Vec<String> = (0..n).map(|i| format!("t{i}.cell_count")).collect();
         select.push(format!("list_max([{}]) AS cell_count", items.join(", ")));
@@ -1443,7 +1458,7 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
                 .filter(|k| timed[**k])
                 .map(|k| format!("t{k}.period"))
                 .collect();
-            let on_period = if timed[i] && !prior.is_empty() {
+            let on_period = if timed[i] && !prior.is_empty() && !latest {
                 format!(" AND t{i}.period = {}", coalesce(prior))
             } else {
                 String::new()
