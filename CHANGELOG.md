@@ -2,6 +2,9 @@
 
 ## 0.4.1 (DuckDB extension `geosquare_v2`)
 
+Published 2026-12-02 to `https://geosquare-static.s3.ap-southeast-3.amazonaws.com/geosquare-v2`
+(DuckDB 1.4.0 to 2.0.1, all native and Wasm platforms; staged first at `geosquare-v2-staging/0.4.1`).
+
 ### Changed
 
 - Several datasets in one `query_cell_dataset([...])` / `query_cell_datasets` without period
