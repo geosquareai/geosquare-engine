@@ -20,8 +20,8 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v7
 
-      - name: Install Rust 1.94.0
-        uses: dtolnay/rust-toolchain@1.94.0
+      - name: Install Rust 1.95.0
+        uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: rustfmt, clippy
 
@@ -75,8 +75,8 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v7
 
-      - name: Install Rust 1.94.0
-        uses: dtolnay/rust-toolchain@1.94.0
+      - name: Install Rust 1.95.0
+        uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: wasm32-unknown-emscripten
 
