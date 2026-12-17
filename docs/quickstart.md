@@ -163,7 +163,17 @@ See [the CLI README](../cli/README.md) for every option.
 
 ## 5. Browser
 
-The npm package is not published yet. Build it from this repo:
+Install it from npm:
+
+```zsh
+npm install geosquare-engine
+```
+
+```js
+import init, { encode } from "geosquare-engine";
+```
+
+Or build it from this repo:
 
 ```zsh
 cargo install wasm-bindgen-cli --version 0.2.130 --locked   # once

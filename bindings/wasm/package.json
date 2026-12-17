@@ -3,6 +3,23 @@
   "version": "0.1.0",
   "description": "GeoSquare V2 grid engine for JavaScript and the browser: GID codec, BigInt packing, topology, and column detection (spec 2.0).",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/geosquareai/geosquare-engine.git",
+    "directory": "bindings/wasm"
+  },
+  "homepage": "https://github.com/geosquareai/geosquare-engine/tree/main/bindings/wasm#readme",
+  "bugs": {
+    "url": "https://github.com/geosquareai/geosquare-engine/issues"
+  },
+  "keywords": [
+    "geosquare",
+    "grid",
+    "gid",
+    "geospatial",
+    "wasm",
+    "deck.gl"
+  ],
   "type": "module",
   "main": "pkg/geosquare_wasm.js",
   "exports": {

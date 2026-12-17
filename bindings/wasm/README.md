@@ -2,14 +2,14 @@
 
 WebAssembly binding for the GeoSquare V2 core. Use it in the browser and in Node.js.
 
-Status: the codec, packing, topology, detector, cell geometry, rollup, and deck.gl layer are done. All spec 2.0 vectors that do not need CRS pass in JS. The npm package is not published yet. Build it from this repo (see [Build](#build)).
+Status: the codec, packing, topology, detector, cell geometry, rollup, and deck.gl layer are done. All spec 2.0 vectors that do not need CRS pass in JS. Install it with `npm install geosquare-engine`. You can also build it from this repo (see [Build](#build)).
 
 ## Use
 
-The `"geosquare-engine"` import works after the npm package is published. Until then, in this repo, import from the build output instead: `./pkg/geosquare_wasm.js`.
+Import from `"geosquare-engine"`. Inside this repo, you can import the build output instead: `./pkg/geosquare_wasm.js`.
 
 ```js
-import init, { encode, decode, pack, unpack, kRing, detectTable } from "./pkg/geosquare_wasm.js"; // after npm publish: "geosquare-engine"
+import init, { encode, decode, pack, unpack, kRing, detectTable } from "geosquare-engine"; // in this repo: "./pkg/geosquare_wasm.js"
 
 await init(); // call once, before any other function
 
@@ -162,14 +162,14 @@ Apache-2.0. See the repository `LICENSE`.
 
 Binding WebAssembly untuk core GeoSquare V2. Dipakai di browser dan Node.js.
 
-Status: codec, packing, topologi, detector, geometri sel, rollup, dan layer deck.gl sudah ada. Semua vector spec 2.0 yang tidak butuh CRS lulus di JS. Paket npm belum dipublikasikan. Bangun dari repo ini (lihat bagian Build di atas).
+Status: codec, packing, topologi, detector, geometri sel, rollup, dan layer deck.gl sudah ada. Semua vector spec 2.0 yang tidak butuh CRS lulus di JS. Pasang dengan `npm install geosquare-engine`. Bisa juga bangun dari repo ini (lihat bagian Build di atas).
 
 ## Pakai
 
-Import `"geosquare-engine"` baru bisa dipakai setelah paket npm dipublikasikan. Sampai saat itu, di repo ini, import dari hasil build: `./pkg/geosquare_wasm.js`.
+Import dari `"geosquare-engine"`. Di dalam repo ini, bisa juga import dari hasil build: `./pkg/geosquare_wasm.js`.
 
 ```js
-import init, { encode, decode, pack, unpack, kRing, detectTable } from "./pkg/geosquare_wasm.js"; // setelah publish npm: "geosquare-engine"
+import init, { encode, decode, pack, unpack, kRing, detectTable } from "geosquare-engine"; // di repo ini: "./pkg/geosquare_wasm.js"
 
 await init(); // sekali saja, sebelum fungsi lain dipanggil
 

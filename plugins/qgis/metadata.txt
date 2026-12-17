@@ -2,10 +2,16 @@
 name=GeoSquare E14
 qgisMinimumVersion=4.0
 description=Create WGS84 cell layers from GeoSquare GIDs and roll them up to an ancestor level.
-about=Internal analysis plugin for GeoSquare V2. v1 creates in-memory layers only and does not implement k-anonymity.
+about=Turns a GeoSquare V2 GID column into an in-memory polygon layer, and sums numeric fields up to a parent level. It writes no files and makes no network calls. It does not apply k-anonymity, so check small counts before you share any output. Needs the geosquare-engine Python package in QGIS's own Python (Python 3.11 or newer): python3 -m pip install geosquare-engine
 version=1.0.0
 author=GeoSquare
 email=engineering@geosquare.ai
 repository=https://github.com/geosquareai/geosquare-engine
+tracker=https://github.com/geosquareai/geosquare-engine/issues
+homepage=https://github.com/geosquareai/geosquare-engine/tree/main/plugins/qgis
+icon=icon.png
 category=Vector
+tags=geosquare,grid,gid,dggs,aggregation,vector
+changelog=1.0.0 - First public release: cells from GID field, rollup to level
 experimental=True
+deprecated=False
