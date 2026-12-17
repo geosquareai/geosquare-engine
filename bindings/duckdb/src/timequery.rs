@@ -584,13 +584,8 @@ pub fn filter(plan: Plan, q: &TimeQuery) -> Plan {
     if let Some(Vintage::AsOf(d)) = &q.vintage {
         conds.push(format!("vintage_date <= DATE {}", lit(d)));
     }
-    let pick = match &q.vintage {
-        Some(Vintage::Latest | Vintage::AsOf(_)) => {
-            " QUALIFY row_number() OVER (PARTITION BY gid, period ORDER BY vintage_date DESC) = 1"
-        }
-        _ => "",
-    };
-    if conds.is_empty() && pick.is_empty() {
+    let pick = matches!(q.vintage, Some(Vintage::Latest | Vintage::AsOf(_)));
+    if conds.is_empty() && !pick {
         return plan;
     }
     let cond = if conds.is_empty() {
@@ -600,7 +595,17 @@ pub fn filter(plan: Plan, q: &TimeQuery) -> Plan {
     };
     let visible = q.default_visible;
     let wrap = |inner: &str| {
-        let s = format!("SELECT * FROM ({inner}) WHERE {cond}{pick}");
+        // The newest vintage per (cell, period) is picked by a semi join, not a QUALIFY window:
+        // DuckDB 1.5.0 fails to bind a QUALIFY when the outer query selects some columns.
+        // shortcut: the cube is read twice; upgrade to a QUALIFY once DuckDB 1.5.0 is off the matrix.
+        let s = if pick {
+            format!(
+                "SELECT * FROM ({inner}) WHERE {cond} AND (gid, period, vintage_date) IN \
+                 (SELECT gid, period, max(vintage_date) FROM ({inner}) WHERE {cond} GROUP BY gid, period)"
+            )
+        } else {
+            format!("SELECT * FROM ({inner}) WHERE {cond}")
+        };
         if visible {
             format!("SELECT * FROM ({s}) QUALIFY period = max(period) OVER ()")
         } else {
