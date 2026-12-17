@@ -7,8 +7,8 @@
 //! manifest metrics) or their period chunk in the file name (partitioned), and are skipped
 //! when they cannot hold a period of the range.
 
-use crate::sql::{self, lit, Plan, Params, E};
-use crate::timecube::{next_label, nests, parse_label, rollup_sql, time_rule, Grain};
+use crate::sql::{self, lit, Params, Plan, E};
+use crate::timecube::{nests, next_label, parse_label, rollup_sql, time_rule, Grain};
 use serde_json::Value as Json;
 
 /// The period type of a time cube manifest; None for cell_values datasets.
@@ -31,7 +31,10 @@ fn label_grain(label: &str) -> Result<Grain, E> {
         7 => Grain::new("month", None),
         10 => Grain::new("day", None),
         13 => Grain::new("hour", Some(1)),
-        _ => Err(format!("{label:?} is not a period label (YYYY, YYYY-MM, YYYY-MM-DD or YYYY-MM-DDTHH)").into()),
+        _ => Err(format!(
+            "{label:?} is not a period label (YYYY, YYYY-MM, YYYY-MM-DD or YYYY-MM-DDTHH)"
+        )
+        .into()),
     }
 }
 
@@ -91,7 +94,13 @@ impl TimeQuery {
     }
 }
 
-const PARAMS: [&str; 5] = ["period", "period_from", "period_to", "time_rollup", "time_rule"];
+const PARAMS: [&str; 5] = [
+    "period",
+    "period_from",
+    "period_to",
+    "time_rollup",
+    "time_rule",
+];
 
 /// The time parameters of a read: `period` (one label, of the dataset's period type or
 /// coarser: '2026-02' is every day of February), `period_from` (inclusive) and `period_to`
@@ -102,15 +111,26 @@ const PARAMS: [&str; 5] = ["period", "period_from", "period_to", "time_rollup", 
 /// period) instead of refusing them.
 pub fn parse(p: &Params, manifest: Option<&Json>, static_ok: bool) -> Result<Option<TimeQuery>, E> {
     let Some(grain) = grain_of(manifest)? else {
-        if let Some(k) = PARAMS.iter().find(|k| p.get(k).is_some()).filter(|_| !static_ok) {
-            return Err(format!("{k} is for time cubes (cell_time_values); this dataset has no periods").into());
+        if let Some(k) = PARAMS
+            .iter()
+            .find(|k| p.get(k).is_some())
+            .filter(|_| !static_ok)
+        {
+            return Err(format!(
+                "{k} is for time cubes (cell_time_values); this dataset has no periods"
+            )
+            .into());
         }
         return Ok(None);
     };
     let check = |name: &str, label: &str| -> Result<Grain, E> {
         let g = label_grain(label).map_err(|e| format!("{name}: {e}"))?;
         if g.width() > grain.width() {
-            return Err(format!("{name} {label:?} is finer than the dataset's {} periods", grain.spec()).into());
+            return Err(format!(
+                "{name} {label:?} is finer than the dataset's {} periods",
+                grain.spec()
+            )
+            .into());
         }
         // A label of the dataset's own type must be one of its periods (hour buckets).
         let g = if g.width() == grain.width() { grain } else { g };
@@ -137,7 +157,10 @@ pub fn parse(p: &Params, manifest: Option<&Json>, static_ok: bool) -> Result<Opt
             }
             if let (Some(f), Some(t)) = (&from, &to) {
                 if f >= t {
-                    return Err(format!("period_from {f} must be before period_to {t} (the range is half-open)").into());
+                    return Err(format!(
+                        "period_from {f} must be before period_to {t} (the range is half-open)"
+                    )
+                    .into());
                 }
             }
             (from.is_some() || to.is_some()).then_some(PeriodRange { from, to })
@@ -163,7 +186,12 @@ pub fn parse(p: &Params, manifest: Option<&Json>, static_ok: bool) -> Result<Opt
     if rule.is_some() && rollup.is_none() {
         return Err("time_rule needs time_rollup".into());
     }
-    Ok(Some(TimeQuery { grain, range, rollup, rule }))
+    Ok(Some(TimeQuery {
+        grain,
+        range,
+        rollup,
+        rule,
+    }))
 }
 
 /// Keep the rows of the period range: `SELECT * FROM (plan) WHERE period ...`.
@@ -182,8 +210,15 @@ pub fn filter(plan: Plan, q: &TimeQuery) -> Plan {
 /// TOTAL are summed; MEASUREMENT takes its declared `time_aggregation` (mean, min, max) or
 /// `time_rule`; CATEGORICAL cannot be rolled up. Adds `period_count`, the number of dataset
 /// periods in each row.
-pub fn rollup(plan: Plan, q: &TimeQuery, manifest: Option<&Json>, present: Option<&[String]>) -> Result<Plan, E> {
-    let Some(target) = &q.rollup else { return Ok(plan) };
+pub fn rollup(
+    plan: Plan,
+    q: &TimeQuery,
+    manifest: Option<&Json>,
+    present: Option<&[String]>,
+) -> Result<Plan, E> {
+    let Some(target) = &q.rollup else {
+        return Ok(plan);
+    };
     let over = crate::metadata::PerColumn::parse(q.rule.clone(), "time_rule")?;
     let mut names = Vec::new();
     let mut aggs = Vec::new();
@@ -201,10 +236,17 @@ pub fn rollup(plan: Plan, q: &TimeQuery, manifest: Option<&Json>, present: Optio
         let rule = match over.get(name) {
             Some(r) => match r {
                 "sum" | "mean" | "min" | "max" => r.to_string(),
-                other => return Err(format!("time_rule of {name} must be sum, mean, min or max; received {other:?}").into()),
+                other => {
+                    return Err(format!(
+                        "time_rule of {name} must be sum, mean, min or max; received {other:?}"
+                    )
+                    .into())
+                }
             },
             None => time_rule(semantics, f.get("time_aggregation").and_then(Json::as_str))
-                .map_err(|e| format!("column {name}: {e}; pass time_rule := '{{\"{name}\": \"mean\"}}'"))?
+                .map_err(|e| {
+                    format!("column {name}: {e}; pass time_rule := '{{\"{name}\": \"mean\"}}'")
+                })?
                 .to_string(),
         };
         let c = format!("r.{}", sql::ident(name));
@@ -221,9 +263,20 @@ pub fn rollup(plan: Plan, q: &TimeQuery, manifest: Option<&Json>, present: Optio
         Some(to) => format!("{} AS period, ", rollup_sql("r.period", &q.grain, to)?),
         None => String::new(),
     };
-    let order = if target.is_some() { "gid, period" } else { "gid" };
-    let exclude = std::iter::once("period".to_string()).chain(names).collect::<Vec<_>>().join(", ");
-    let aggs = if aggs.is_empty() { String::new() } else { format!("{}, ", aggs.join(", ")) };
+    let order = if target.is_some() {
+        "gid, period"
+    } else {
+        "gid"
+    };
+    let exclude = std::iter::once("period".to_string())
+        .chain(names)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let aggs = if aggs.is_empty() {
+        String::new()
+    } else {
+        format!("{}, ", aggs.join(", "))
+    };
     let wrap = |inner: &str| {
         format!(
             "SELECT r.* EXCLUDE ({exclude}), {period}{aggs}count(*) AS period_count \
@@ -243,7 +296,10 @@ mod tests {
 
     #[test]
     fn ranges() {
-        let r = PeriodRange { from: Some("2026-02".into()), to: Some("2026-03".into()) };
+        let r = PeriodRange {
+            from: Some("2026-02".into()),
+            to: Some("2026-03".into()),
+        };
         assert!(r.overlaps("2026-01-30", "2026-02-01"));
         assert!(!r.overlaps("2026-03-01", "2026-03-05"));
         assert!(!r.overlaps("2026-01-01", "2026-01-31"));
@@ -251,7 +307,12 @@ mod tests {
         assert!(!r.overlaps_chunk("2026-03"));
         assert!(!r.overlaps_chunk("2026-01"));
         assert!(r.overlaps_chunk("2026"));
-        let d = PeriodRange { from: Some("2026-02-15".into()), to: None };
-        assert!(d.overlaps_chunk("2026-02") && !d.overlaps_chunk("2026-01") && d.overlaps_chunk("2027"));
+        let d = PeriodRange {
+            from: Some("2026-02-15".into()),
+            to: None,
+        };
+        assert!(
+            d.overlaps_chunk("2026-02") && !d.overlaps_chunk("2026-01") && d.overlaps_chunk("2027")
+        );
     }
 }

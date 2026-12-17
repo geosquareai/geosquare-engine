@@ -11,6 +11,7 @@
 //! Every Parquet file carries the cell manifest under the key `geosquare.manifest`, and
 //! files are zstd-compressed with small row groups so packed_id ranges prune well.
 
+use crate::timecube::Grain;
 use crate::{
     dataset::{self, join, MANIFEST_FILE, MANIFEST_KEY, PREFIX_INDEX_FILE},
     grid::{domain_by_code, level_u8},
@@ -20,7 +21,6 @@ use crate::{
     sql::{self, ident, lit, Lease, Params, Plan, E},
     storage::{is_local, local, S3Params, Storage},
 };
-use crate::timecube::Grain;
 use geosquare_core::{codec, domain::Domain, packing, topology};
 use serde_json::{json, Value as Json};
 use std::{
@@ -129,7 +129,12 @@ fn chunk_width(name: &str, grain: &Grain) -> Result<usize, E> {
         "year" => 4,
         "month" => 7,
         "day" => 10,
-        other => return Err(format!("time_chunk must be 'none', 'year', 'month' or 'day'; received {other:?}").into()),
+        other => {
+            return Err(format!(
+                "time_chunk must be 'none', 'year', 'month' or 'day'; received {other:?}"
+            )
+            .into())
+        }
     };
     // A chunk finer than the period type holds one period: use the period itself.
     Ok(w.min(grain.width()))
@@ -238,7 +243,13 @@ pub fn plan_write(p: &Params) -> Result<Plan, E> {
                 })
             }
             None => {
-                for k in ["bucket_hours", "period_start", "period_end", "time_chunk", "time_aggregation"] {
+                for k in [
+                    "bucket_hours",
+                    "period_start",
+                    "period_end",
+                    "time_chunk",
+                    "time_aggregation",
+                ] {
                     if p.get(k).is_some() {
                         return Err(format!("{k} is for time cubes: pass period_type := 'day' (or year, month, hour)").into());
                     }
@@ -838,7 +849,10 @@ fn stage(lease: &Lease, query: &str, o: &Options) -> Result<Staged, E> {
         return Err(format!("column {c:?} is a reserved cell-dataset name; rename it").into());
     }
     if o.time.is_some() && !has("period") {
-        return Err("a time cube needs a period column (labels such as 2026-11-19; pass period_type)".into());
+        return Err(
+            "a time cube needs a period column (labels such as 2026-11-19; pass period_type)"
+                .into(),
+        );
     }
     let domain = match &o.domain_code {
         Some(c) => domain_by_code(c)?,
@@ -1012,13 +1026,25 @@ fn stage_time(lease: &Lease, stage: &str, t: &TimeOpt, n: i64) -> Result<StagedT
     if num(&r[1]) > 0 {
         let bad = one_row(
             lease,
-            &format!("SELECT any_value(period) FROM {stage} WHERE NOT period_valid(period, {spec})"),
+            &format!(
+                "SELECT any_value(period) FROM {stage} WHERE NOT period_valid(period, {spec})"
+            ),
         )?;
         let example = bad[0].clone().unwrap_or_default();
-        let why = parse_label(&example, &t.grain).err().map_or(String::new(), |e| e.to_string());
-        return Err(format!("{} rows have a period that is not a {} label, e.g. {why}", num(&r[1]), t.grain.spec()).into());
+        let why = parse_label(&example, &t.grain)
+            .err()
+            .map_or(String::new(), |e| e.to_string());
+        return Err(format!(
+            "{} rows have a period that is not a {} label, e.g. {why}",
+            num(&r[1]),
+            t.grain.spec()
+        )
+        .into());
     }
-    let (lo, hi) = (r[2].clone().unwrap_or_default(), r[3].clone().unwrap_or_default());
+    let (lo, hi) = (
+        r[2].clone().unwrap_or_default(),
+        r[3].clone().unwrap_or_default(),
+    );
     let start = match &t.start {
         Some(s) => {
             parse_label(s, &t.grain).map_err(|e| format!("period_start: {e}"))?;
@@ -1039,7 +1065,10 @@ fn stage_time(lease: &Lease, stage: &str, t: &TimeOpt, n: i64) -> Result<StagedT
     if lo < start || hi >= end {
         return Err(format!("periods {lo} to {hi} are not all inside [{start}, {end})").into());
     }
-    let distinct = num(&one_row(lease, &format!("SELECT count(*) FROM (SELECT DISTINCT packed_id, period FROM {stage})"))?[0]);
+    let distinct = num(&one_row(
+        lease,
+        &format!("SELECT count(*) FROM (SELECT DISTINCT packed_id, period FROM {stage})"),
+    )?[0]);
     if distinct != n {
         return Err(format!(
             "{} duplicate (cell, period) pairs: a time cube holds one row per cell and period (aggregate first)",
@@ -1209,7 +1238,11 @@ fn manifest(
 /// with `time_aggregation` per value field and, when appending, the union of both ranges.
 fn time_manifest(m: &mut Json, t: &StagedTime, o: &Options) -> Result<(), E> {
     let (mut start, mut end) = (t.start.clone(), t.end.clone());
-    let prev = o.prev.as_ref().map(|(p, _)| p).filter(|_| o.mode != "overwrite");
+    let prev = o
+        .prev
+        .as_ref()
+        .map(|(p, _)| p)
+        .filter(|_| o.mode != "overwrite");
     if let Some(p) = prev {
         if let (Some(a), Some(b)) = (
             p.get("period_start").and_then(Json::as_str),
@@ -1244,18 +1277,31 @@ fn time_manifest(m: &mut Json, t: &StagedTime, o: &Options) -> Result<(), E> {
     let map = match t.aggregation.as_deref().map(str::trim) {
         Some(x) if x.starts_with('{') => match serde_json::from_str::<Json>(x) {
             Ok(Json::Object(m)) => Some(m),
-            _ => return Err("time_aggregation must be mean, min, max or a JSON object {column: rule}".into()),
+            _ => {
+                return Err(
+                    "time_aggregation must be mean, min, max or a JSON object {column: rule}"
+                        .into(),
+                )
+            }
         },
         _ => None,
     };
     let kept = |name: &str| -> Option<Json> {
-        prev?.get("value_fields")?.as_array()?.iter()
+        prev?
+            .get("value_fields")?
+            .as_array()?
+            .iter()
             .find(|f| f.get("name").and_then(Json::as_str) == Some(name))?
-            .get("time_aggregation").cloned()
+            .get("time_aggregation")
+            .cloned()
     };
     if let Some(fields) = m.get_mut("value_fields").and_then(Json::as_array_mut) {
         for f in fields {
-            let name = f.get("name").and_then(Json::as_str).unwrap_or("").to_string();
+            let name = f
+                .get("name")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_string();
             let measurement = f.get("semantics").and_then(Json::as_str) == Some("MEASUREMENT");
             let given = match (&map, &t.aggregation) {
                 (Some(m), _) => m.get(&name).and_then(Json::as_str).map(str::to_string),
@@ -1264,7 +1310,10 @@ fn time_manifest(m: &mut Json, t: &StagedTime, o: &Options) -> Result<(), E> {
             };
             if let Some(g) = &given {
                 if !matches!(g.as_str(), "mean" | "min" | "max") {
-                    return Err(format!("time_aggregation of {name} must be mean, min or max; received {g:?}").into());
+                    return Err(format!(
+                        "time_aggregation of {name} must be mean, min or max; received {g:?}"
+                    )
+                    .into());
                 }
             }
             f["time_aggregation"] = match given {
@@ -1510,7 +1559,11 @@ fn inherit_time(o: &mut Options) -> Result<(), E> {
                 .pointer("/storage/time_chunk")
                 .and_then(Json::as_str)
                 .unwrap_or("month");
-            let keep = |k: &str| replace.then(|| prev.get(k).and_then(Json::as_str).map(str::to_string)).flatten();
+            let keep = |k: &str| {
+                replace
+                    .then(|| prev.get(k).and_then(Json::as_str).map(str::to_string))
+                    .flatten()
+            };
             o.time = Some(TimeOpt {
                 chunk: chunk_width(chunk, &grain)?,
                 grain,
@@ -1849,7 +1902,12 @@ fn write_partitioned(
         ),
     )?
     .into_iter()
-    .map(|r| (r[0].clone().unwrap_or_default(), r[1].clone().unwrap_or_default()))
+    .map(|r| {
+        (
+            r[0].clone().unwrap_or_default(),
+            r[1].clone().unwrap_or_default(),
+        )
+    })
     .collect();
     let mut prefixes: Vec<String> = pairs.iter().map(|(p, _)| p.clone()).collect();
     prefixes.dedup();
@@ -1861,12 +1919,18 @@ fn write_partitioned(
         let name = if chunk.is_empty() {
             "part-00000.parquet".to_string()
         } else {
-            chunk_index.entry(p.clone()).or_default().push(chunk.clone());
+            chunk_index
+                .entry(p.clone())
+                .or_default()
+                .push(chunk.clone());
             format!("period={chunk}.parquet")
         };
         let rel = format!("data/gid_prefix={p}/{name}");
         ensure_dir(&join(root, &format!("data/gid_prefix={p}")))?;
-        let time_filter = st.time.as_ref().map_or("TRUE".into(), |t| t.chunk_filter(chunk));
+        let time_filter = st
+            .time
+            .as_ref()
+            .map_or("TRUE".into(), |t| t.chunk_filter(chunk));
         specs.push(FileSpec {
             path: rel.clone(),
             predicate: format!("packed_id BETWEEN {lo} AND {hi} AND {time_filter}"),
@@ -1888,7 +1952,11 @@ fn write_partitioned(
         facts.as_ref(),
     )?;
     let (columns, options) = (folder_columns(st, o), parquet_options(o, &m, ""));
-    let order = if st.time.is_some() { "packed_id, period" } else { "packed_id" };
+    let order = if st.time.is_some() {
+        "packed_id, period"
+    } else {
+        "packed_id"
+    };
     let files = jobs.len();
     sql::par_map(jobs, write_threads(), |l, (lo, hi, time_filter, target)| {
         sql::exec_on(
@@ -1918,7 +1986,11 @@ fn write_partitioned(
     )?;
     if !chunk_index.is_empty() {
         // Chunk files per prefix, for readers that cannot list folders.
-        write_json(lease, &join(root, dataset::CHUNK_INDEX_FILE), &json!(chunk_index))?;
+        write_json(
+            lease,
+            &join(root, dataset::CHUNK_INDEX_FILE),
+            &json!(chunk_index),
+        )?;
     }
     Ok(vec![vec![
         Some("partitioned".into()),
@@ -2321,8 +2393,16 @@ fn write_iceberg(
             format!("{a}.packed_id = {b}.packed_id")
         }
     };
-    let what = if timed { "(cell, period) rows" } else { "cells" };
-    let order = if timed { "packed_id, period" } else { "packed_id" };
+    let what = if timed {
+        "(cell, period) rows"
+    } else {
+        "cells"
+    };
+    let order = if timed {
+        "packed_id, period"
+    } else {
+        "packed_id"
+    };
     let mut replaced: std::collections::HashSet<String> = Default::default();
     let mut replaced_rows = 0i64;
     let mut staged_rows = st.rows;
@@ -2507,7 +2587,9 @@ fn write_iceberg(
         let filter = format!(
             "packed_id >= {pt} AND packed_id < {} AND {}",
             pt + width,
-            st.time.as_ref().map_or("TRUE".into(), |t| t.chunk_filter(chunk))
+            st.time
+                .as_ref()
+                .map_or("TRUE".into(), |t| t.chunk_filter(chunk))
         );
         specs.push(FileSpec {
             path: rel.clone(),

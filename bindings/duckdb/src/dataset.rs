@@ -283,7 +283,10 @@ fn partition_files(
     src: &Source,
     period: Option<&crate::timequery::PeriodRange>,
 ) -> Result<Vec<String>, E> {
-    let keep = |f: &String| match (period, f.rsplit('/').next().and_then(|n| n.strip_prefix("period="))) {
+    let keep = |f: &String| match (
+        period,
+        f.rsplit('/').next().and_then(|n| n.strip_prefix("period=")),
+    ) {
         (Some(r), Some(n)) => r.overlaps_chunk(n.strip_suffix(".parquet").unwrap_or(n)),
         _ => true,
     };
@@ -309,7 +312,12 @@ fn partition_files(
                     .into_iter()
                     .flatten()
                     .filter_map(Json::as_str)
-                    .map(move |c| join(&src.root, &format!("data/gid_prefix={prefix}/period={c}.parquet")))
+                    .map(move |c| {
+                        join(
+                            &src.root,
+                            &format!("data/gid_prefix={prefix}/period={c}.parquet"),
+                        )
+                    })
             })
             .filter(keep)
             .collect());
@@ -639,7 +647,10 @@ pub fn plan_read(p: &Params) -> Result<Plan, E> {
                     let files = partition_files(&lease, &src, Some(r))?;
                     if files.is_empty() {
                         // No chunk in the range: the columns of the dataset, no rows.
-                        format!("(SELECT * FROM {} LIMIT 0)", from_clause(&lease, &src, None)?)
+                        format!(
+                            "(SELECT * FROM {} LIMIT 0)",
+                            from_clause(&lease, &src, None)?
+                        )
                     } else {
                         from_clause(&lease, &src, Some(&files))?
                     }
@@ -1020,7 +1031,10 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
     // so its values repeat for every period.
     let timed: Vec<bool> = parts.iter().map(|(_, _, c)| c.has_period()).collect();
     let periods = |upto: usize| -> Vec<String> {
-        (0..upto).filter(|k| timed[*k]).map(|k| format!("t{k}.period")).collect()
+        (0..upto)
+            .filter(|k| timed[*k])
+            .map(|k| format!("t{k}.period"))
+            .collect()
     };
     let any_timed = timed.iter().any(|t| *t);
     if any_timed {
@@ -1083,7 +1097,9 @@ pub fn plan_query_multi(p: &Params) -> Result<Plan, E> {
             } else {
                 String::new()
             };
-            from.push_str(&format!(" FULL JOIN ({s}) AS t{i} ON t{i}.{key} = {on}{on_period}"));
+            from.push_str(&format!(
+                " FULL JOIN ({s}) AS t{i} ON t{i}.{key} = {on}{on_period}"
+            ));
         }
         let order = if any_timed { "1, 3" } else { "1" };
         format!("SELECT {} FROM {from} ORDER BY {order}", select.join(", "))
