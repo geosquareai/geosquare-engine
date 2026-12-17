@@ -223,6 +223,25 @@ when two or more cubes are joined; a single cube keeps its `period` column). Old
 not read, so a higher value in an earlier year never replaces the latest one.
 
 ```sql
+-- setup: a yearly population cube, a monthly POI cube and a static hazard index, on level 12 cells
+SELECT * FROM write_cell_dataset(
+  'SELECT packed_id, y AS period, (packed_id % 7)::DOUBLE AS population
+   FROM polygon_to_cells(''ID'', ''POLYGON ((106.78 -6.24, 106.84 -6.24, 106.84 -6.20, 106.78 -6.20, 106.78 -6.24))'', 12), (VALUES (''2024''), (''2025'')) t(y)',
+  '/data/population', layout := 'flat', period_type := 'year', value_semantics := 'COUNT');
+
+SELECT * FROM write_cell_dataset(
+  'SELECT packed_id, m AS period, (packed_id % 3)::DOUBLE AS shops
+   FROM polygon_to_cells(''ID'', ''POLYGON ((106.78 -6.24, 106.84 -6.24, 106.84 -6.20, 106.78 -6.20, 106.78 -6.24))'', 12), (VALUES (''2026-10''), (''2026-11'')) t(m)',
+  '/data/poi', layout := 'flat', period_type := 'month', value_semantics := 'COUNT');
+
+SELECT * FROM write_cell_dataset(
+  'SELECT packed_id, (packed_id % 11)::DOUBLE AS hazard
+   FROM polygon_to_cells(''ID'', ''POLYGON ((106.78 -6.24, 106.84 -6.24, 106.84 -6.20, 106.78 -6.20, 106.78 -6.24))'', 12)',
+  '/data/hazard', layout := 'flat', value_semantics := 'MEASUREMENT',
+  space_aggregation := '{"hazard": "max"}');
+```
+
+```sql
 -- latest population year, latest POI month and a static hazard index, one row per 1 km cell
 SELECT gid, population, shops, hazard, population__period, poi__period
 FROM query_cell_dataset(['/data/population', '/data/poi', '/data/hazard'],
