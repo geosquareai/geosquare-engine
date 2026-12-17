@@ -203,8 +203,9 @@ def test_refusals():
     refused(
         "SELECT * FROM write_cell_dataset(?, ?, layout := 'flat', manifest_version := '2.0')", [q, p], "manifest_version must be"
     )
+    # A 1.0 write stores rules (dataset_info) and checks them; this used to say "need rollup_level".
     refused(
-        "SELECT * FROM write_cell_dataset(?, ?, layout := 'flat', space_aggregation := ?)", [q, p, RULES], "need rollup_level"
+        "SELECT * FROM write_cell_dataset(?, ?, layout := 'flat', space_aggregation := ?)", [q, p, RULES], "not allowed for MEASUREMENT"
     )
     check(not glob.glob(f"{p}/data/**/*.parquet", recursive=True), "a refused write wrote data")
 

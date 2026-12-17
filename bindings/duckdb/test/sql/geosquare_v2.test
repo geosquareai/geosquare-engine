@@ -1,0 +1,41 @@
+# name: test/sql/geosquare_v2.test
+# description: smoke tests for the geosquare_v2 extension (run by DuckDB extension-ci-tools)
+# group: [geosquare_v2]
+
+# Before loading, the functions do not exist
+statement error
+SELECT point_to_cell('ID', 106.8456, -6.2088, 12);
+----
+Catalog Error
+
+require geosquare_v2
+
+query I
+SELECT geosquare_engine_version() LIKE 'geosquare_v2 %spec 2.0%';
+----
+true
+
+# lon/lat -> cell (spec 2.0 vector, Jakarta, level 12)
+query IIIIII
+SELECT c.domain_code, c.level, c.x_idx, c.y_idx, c.gid, c.packed_id
+FROM (SELECT point_to_cell('ID', 106.8456, -6.2088, 12) AS c);
+----
+ID	12	475346	491835	H2X545V394J4	31528546978143852
+
+query I
+SELECT point_to_cell('ID', 106.8456, -6.2088, 12).uri;
+----
+geosquare:v2:ID:H2X545V394J4
+
+# polygon -> cells with coverage ratios
+query II
+SELECT count(*), round(sum(coverage_ratio), 6)
+FROM polygon_to_cells('ID', 'POLYGON ((106.80 -6.25, 106.85 -6.25, 106.85 -6.20, 106.80 -6.20, 106.80 -6.25))', 12);
+----
+12396	12170.662151
+
+query I
+SELECT bool_and(coverage_ratio > 0 AND coverage_ratio <= 1)
+FROM polygon_to_cells('ID', 'POLYGON ((106.80 -6.25, 106.85 -6.25, 106.85 -6.20, 106.80 -6.20, 106.80 -6.25))', 12);
+----
+true

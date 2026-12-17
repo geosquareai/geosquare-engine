@@ -203,3 +203,62 @@ jobs:
           (cd repo && find . -name '*.wasm' | while read -r f; do mkdir -p "../repo_wasm_gz/$(dirname "$f")"; gzip -9 -n -c "$f" > "../repo_wasm_gz/$f"; done)
           aws s3 sync repo_wasm_gz "s3://$BUCKET/${PREFIX:+$PREFIX/}" --content-type application/wasm --content-encoding gzip
           aws s3 cp repo/index.json "s3://$BUCKET/${PREFIX:+$PREFIX/}index.json" --content-type application/json
+
+  # Same build duckdb/community-extensions will run (signed there, served by
+  # INSTALL geosquare_v2 FROM community). Gate for the pull request below.
+  community_build:
+    name: Community build check
+    if: startsWith(github.ref, 'refs/tags/duckdb-v')
+    uses: ./.github/workflows/duckdb-community.yml
+
+  # Opens (or updates) a pull request to duckdb/community-extensions that points
+  # extensions/geosquare_v2/description.yml at this tag's commit. DuckDB maintainers merge it.
+  # Needs secret COMMUNITY_EXTENSIONS_TOKEN: a token of the account that owns the fork of
+  # duckdb/community-extensions (classic PAT with public_repo, or fine-grained with contents +
+  # pull requests on the fork). Without it the job only prints the descriptor.
+  community_pr:
+    name: Pull request to duckdb/community-extensions
+    needs: [repository, community_build]
+    if: startsWith(github.ref, 'refs/tags/duckdb-v')
+    runs-on: ubuntu-22.04
+    env:
+      GH_TOKEN: ${{ secrets.COMMUNITY_EXTENSIONS_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Descriptor for this tag
+        id: desc
+        run: |
+          VERSION="${GITHUB_REF_NAME#duckdb-v}"
+          CARGO="$(grep -m1 '^version' bindings/duckdb/Cargo.toml | cut -d'"' -f2)"
+          if [ "$VERSION" != "$CARGO" ]; then
+            echo "tag $GITHUB_REF_NAME does not match bindings/duckdb/Cargo.toml version $CARGO" >&2; exit 1
+          fi
+          python3 bindings/duckdb/scripts/community_descriptor.py --version "$VERSION" --ref "$GITHUB_SHA" --out descriptor/description.yml
+          cat descriptor/description.yml
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Open pull request
+        if: env.GH_TOKEN != ''
+        env:
+          VERSION: ${{ steps.desc.outputs.version }}
+        run: |
+          set -euo pipefail
+          FORK_OWNER="$(gh api user --jq .login)"
+          gh repo fork duckdb/community-extensions --clone=false >/dev/null 2>&1 || true
+          gh repo sync "$FORK_OWNER/community-extensions" --source duckdb/community-extensions --branch main
+          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/$FORK_OWNER/community-extensions" ce
+          cd ce
+          BRANCH="geosquare_v2-$VERSION"
+          git checkout -b "$BRANCH"
+          mkdir -p extensions/geosquare_v2
+          cp ../descriptor/description.yml extensions/geosquare_v2/description.yml
+          git add extensions/geosquare_v2/description.yml
+          if git diff --cached --quiet; then echo "descriptor unchanged"; exit 0; fi
+          git -c user.name="$FORK_OWNER" -c user.email="$FORK_OWNER@users.noreply.github.com" \
+            commit -q -m "geosquare_v2: $VERSION"
+          git push -f origin "$BRANCH"
+          if gh pr view "$FORK_OWNER:$BRANCH" -R duckdb/community-extensions >/dev/null 2>&1; then
+            echo "pull request already open"; exit 0
+          fi
+          gh pr create -R duckdb/community-extensions --head "$FORK_OWNER:$BRANCH" --base main \
+            --title "geosquare_v2: $VERSION" \
+            --body "Update geosquare_v2 to $VERSION (geosquareai/geosquare-engine@$GITHUB_SHA, tag $GITHUB_REF_NAME). Built and tested with the extension-ci-tools distribution workflow in the source repository before this PR was opened."

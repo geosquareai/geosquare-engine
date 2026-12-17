@@ -4,3 +4,5 @@ repo/
 target/
 .venvs/
 dist_extra/
+configure/
+duckdb_unittest_tempdir/

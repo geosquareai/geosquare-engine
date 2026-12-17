@@ -11,8 +11,10 @@ extension `geosquare_grid_duckdb`.
 ## Install
 
 Published repository (public, CORS enabled) with builds for every DuckDB release from 1.4.0
-to 2.0.0: `linux_amd64` and `linux_arm64` (glibc 2.28+), and for DuckDB-Wasm `wasm_eh`,
-`wasm_mvp` and `wasm_threads`:
+to 2.0.1: `linux_amd64` and `linux_arm64` (glibc 2.28+), `windows_amd64`, `osx_amd64` and
+`osx_arm64` (macOS 11+), and for DuckDB-Wasm `wasm_eh`, `wasm_mvp` and `wasm_threads`.
+DuckDB 1.4.5 (Python wheel) fails to install any extension from an `https://` repository,
+DuckDB's own included; use the same URL with `http://` there:
 
 ```sql
 SET allow_unsigned_extensions = true;   -- the build is not signed by DuckDB
@@ -214,15 +216,22 @@ joins, writes, snapshots, S3/HTTP, choosing a partition level):
 `tests/test_docs_examples.py`.
 Creating and changing datasets (create, insert, update/upsert, delete, schema and partition
 changes, for every layout): [docs/write-guide.md](docs/write-guide.md).
-Time cubes (`cell_time_values`, one row per cell and period: `period_type`, `period`,
-`period_from` / `period_to`, `time_rollup`, file pruning by period):
+Time cubes (`cell_time_values`, one row per cell and period: `period_type` year, quarter,
+month, week, day or hour, `period`, `period_from` / `period_to`, `time_rollup`, file pruning by
+period; a read without a period returns the cube's `default_period`, else the latest period,
+`period := 'all'` the whole cube; opt-in `period_bounds` columns and vintages with as-of reads):
 [docs/time-cube.md](docs/time-cube.md).
+Compact cell sets (`cell_compact_set`), CATEGORICAL `majority_weighted` roll-ups, features to
+cells by value semantics, operational country boundaries, Crosswalk 1.0, time values from any
+query and manifest 1.1 compact extents: [docs/sets-boundaries-crosswalks.md](docs/sets-boundaries-crosswalks.md)
+(checked against the Python reference by `tests/test_parity_oracles.py`).
 Ready-to-use wrappers for Node (`@duckdb/node-api`), the browser (DuckDB-Wasm) and Python,
 with one API (`summarize`, `cells`, `rollup`, `atPoints`, `featureCollection`, `stream`,
 `write`): [examples/](examples/README.md).
 
 These follow the geosquare-v2 cell dataset contract (`manifest.json`, the manifest embedded
-in every Parquet file under `geosquare.manifest`, files sorted by `packed_id`).
+in every Parquet file under `geosquare.manifest` unless an Iceberg table opts out with
+`embed_manifest := false`, files sorted by `packed_id`).
 
 | Layout | Files |
 |---|---|
@@ -248,8 +257,9 @@ SELECT * FROM query_cell_dataset('s3://bucket/population', bbox := [106.8, -6.3,
 ```
 
 `write_cell_dataset(query, path, ...)` options: `layout`, `mode := 'create' | 'overwrite' |
-'append'` (append is Iceberg only), `domain_code`, `level`, `partition_level` (default 5),
-`row_group_size` (default 8192), `identity := 'query' | 'compact'`, `value_semantics`,
+'append'` (append is Iceberg only), `domain_code`, `level`, `partition_level` (new dataset: 5,
+100 km; datasets of level 5 or coarser: `level - 1`; an existing dataset keeps its own), `row_group_size` (new dataset: 131,072; an existing dataset keeps its
+stored value, 8192 if written before 0.4.0), `page_index` (default false; DuckDB 2.0.1+), `identity := 'query' | 'compact'`, `value_semantics`,
 `aggregation_rule`, `value_fields` / `coverage` / `source` (JSON text overriding those
 manifest sections) and `notes`. `value_semantics` / `aggregation_rule` take one word for all
 numeric columns or a JSON object per column, e.g. `'{"population": "COUNT", "score":
@@ -329,8 +339,11 @@ ratios of a line always sum to 1, whereas the Shapely oracle can count such a se
 `radius_m` with a `POINT` queries a circle (true distance); `with_geometry := 'wkb'` and
 `cell_to_wkb(...)` give WKB outlines for DuckDB spatial (vector tiles: see docs).
 
-`snapshot_id := <id>` / `as_of := <timestamp>` on `read_cell_dataset`, `query_cell_dataset` and
-`query_cell_datasets` read an older Iceberg snapshot.
+`snapshot_id := <id>` / `as_of := <timestamp>` / `snapshot_tag := '<tag>'` on `read_cell_dataset`,
+`query_cell_dataset` and `query_cell_datasets` read an older Iceberg snapshot.
+`tag_cell_dataset(path, tag := ..., snapshot_id := <current>)`, `untag_cell_dataset(path, tag :=
+...)` and `cell_dataset_snapshots(path)` manage standard Iceberg tags (see
+[docs/write-guide.md](docs/write-guide.md#snapshot-tags-iceberg)).
 
 Remote reads stream through an internal connection with a 256 MB read-ahead buffer
 (`GEOSQUARE_V2_STREAM_BUFFER`, e.g. `1GB`); DuckDB's ~1 MB default made S3 scans nearly
@@ -344,8 +357,10 @@ an Iceberg table's columns without rewriting data. `list_cell_datasets(prefix)`,
 `read_raster(path, bbox := [...])` streams the pixels of a GeoTIFF/COG (local or S3, range reads)
 for raster-to-cell conversion in SQL. Only pixel centres inside `bbox` are returned.
 
-`compact_cell_dataset(path, partition_level := <current>)` rewrites a dataset with one file per
-partition and keeps its metadata.
+`compact_cell_dataset(path, partition_level := <current>, row_group_size := <current>,
+page_index := <current>, target := NULL, block_mb := NULL)` rewrites a dataset with one file per
+partition and keeps its metadata; given layout options re-lay it out, `target` writes the copy to
+a new location, `block_mb` writes that copy in blocks of partitions (tables larger than memory) (see [docs/write-guide.md](docs/write-guide.md#compact-a-dataset-change-its-layout)).
 
 `expire_snapshots(path, retain_last := 2, older_than := NULL, orphan_age_hours := 24, dry_run := false)`
 drops old Iceberg snapshots and deletes the files only they used (see
@@ -353,6 +368,34 @@ drops old Iceberg snapshots and deletes the files only they used (see
 
 `query_cell_datasets([path, ...], ...)` (or `query_cell_dataset([path, ...], ...)`) queries several
 datasets over one area and joins them per cell (same parameters as `query_cell_dataset`, plus `fill_nulls`).
+Datasets at different levels give rows at the finest level (or `downscale_level`): a coarser
+dataset joins through each cell's ancestor, COUNT/TOTAL split over the descendants and other
+semantics copied (`downscale_rule := 'copy' | 'split'`). Without period parameters every time
+cube reads its own latest period (stored `default_period`, else the latest) and the datasets join
+on the cell alone: one row per cell, the period of each cube in `<table>__period`
+(`time_join := 'latest'`, since 0.4.1). With period parameters time cubes join on equal labels
+(`time_join := 'exact'`), or ASOF across period types with `time_join := 'asof'`. See
+[docs/query-examples.md](docs/query-examples.md#datasets-at-different-levels).
+
+Instead of an area, `query_cell_dataset` / `query_cell_datasets` take `cells := [packed_id, ...]`
+(rows in list order) or `v1_gids := [...]` (one row per v1 gid with `v1_gid` and `v1_split`;
+COUNT/TOTAL divided among the gids sharing a v2 cell). Lists of hundreds of thousands of cells
+work; pass them as a prepared-statement parameter. See
+[docs/query-examples.md](docs/query-examples.md#cell-lists-cells-and-v1_gids).
+
+Planned reads of Iceberg data fetch the data files up to `GEOSQUARE_V2_WHOLE_FILE_BYTES`
+(default 1 MiB, 0 off) whole (up to `GEOSQUARE_V2_WHOLE_FILE_WIDE_BYTES`, 16 MiB, for wide
+reads on DuckDB before 2.0) and the footers of larger ones, in parallel
+(`GEOSQUARE_V2_PREFETCH_THREADS`, default 16), into DuckDB's external file cache before the
+query runs, and return area rows sorted by `packed_id` (see
+[remote reads](docs/query-examples.md#remote-reads)).
+
+`write_cell_dataset(..., embed_manifest := false)` leaves the manifest out of the footers of a
+new Iceberg table (default `true`); `space_aggregation` / `space_weight` are stored for manifest
+1.0 datasets and time cubes too (in `dataset_info`), and `update_cell_metadata` takes
+`space_aggregation`, `space_weight`, `time_aggregation` (time cubes; `sum` is allowed for
+MEASUREMENT) and `default_period` (the period a time-cube read without period returns; see
+[docs/time-cube.md](docs/time-cube.md#default-period)).
 
 `read_cell_dataset` / `query_cell_dataset` take `rollup_level := L` for one row per level-L
 ancestor cell (1 km = 9, 10 km = 7), each value column aggregated by its manifest
@@ -373,6 +416,111 @@ Newest Iceberg metadata: `metadata/version-hint.text` when present, else the thr
 highest-numbered `*.metadata.json` files ranked by `last-updated-ms`. Writes update the
 version hint, so `iceberg_scan('<table dir>')` also sees the newest snapshot.
 
+## 0.4.0: storage layout
+
+New tables get the "p5r128k" layout: partition level 5 (100 km; a level-12 table has one or two
+files per 100 km) with 131,072 rows per row group, for every dataset type (static tables, time
+cubes, cubes with vintages, roll-ups). Existing tables keep theirs (the 0.3.0 production tables
+were written with explicit `partition_level := 7, row_group_size := 8192`).
+
+| | 0.3.0 | 0.4.0 |
+|---|---|---|
+| partition level of a new table | 5 (refused for tables of level 4 and coarser) | 5 (100 km); tables of level 5 or coarser: `level - 1` (level 1: 1) |
+| row group size of a new table | 8192 | 131,072 |
+| append / upsert / overwrite / compaction of an existing table | partition level kept (Iceberg), row group 8192 unless passed on every call | partition level and row group size kept (stored in `dataset_info.row_group_size`; 8192 for tables written before 0.4.0) |
+| re-layout | `mode := 'overwrite'` with new options (metadata passed again) | `compact_cell_dataset(path, partition_level := ..., row_group_size := ..., page_index := ..., target := ..., block_mb := ...)`: in place or into a new location (in blocks for large Iceberg tables), all metadata kept |
+| page index | not written | opt-in `page_index := true` (DuckDB 2.0.1+), stored with the table |
+| read filter on `packed_id` | one min..max range | up to 32 ranges split at the largest gaps (`GEOSQUARE_V2_KEY_RANGES`, 1 = old behaviour) |
+
+Explicit options still write any layout (`partition_level := 7, row_group_size := 8192` is the
+0.3.0 "p7" layout). Details: [docs/write-guide.md](docs/write-guide.md#storage-layout-partition-level-row-group-size-page-index).
+
+Compatibility: files are plain Parquet in either case. A table 0.4.0 writes with default options
+is read by 0.3.0 (and DuckDB 1.4 to 2.0) with the same rows (`tests/test_compat_published.py`:
+90 existing calls identical against the published 0.3.0; `tests/test_layout.py` reads 0.4.0
+tables, including a page-index table, with the 0.3.0 build). 0.3.0 ignores
+`dataset_info.row_group_size`: its appends to a 0.4.0 table write 8192-row groups (readable,
+only the layout differs) and keep the key. Page-index files are read by every DuckDB version;
+only 2.0.1 and later use the index.
+
+Read cost on DuckDB 2.0.1, Jakarta test tables (two 100 km cells of the production
+`people_yearly`, `demography_yearly`, `poi_access_monthly` and `hazard`, written from production
+rows), bytes and requests from DuckDB's HTTP log of a cold run against a local S3 server
+(they matched the in-region benchmark's numbers for p7 and p5r128k to the KB):
+
+| query | p7, 0.3.0 | p5r128k, 0.3.0 | p5r128k, 0.4.0 | p5r128k + `page_index`, 0.4.0 |
+|---|---|---|---|---|
+| 1 km², 1 column, `people_yearly` | 0.52 MB, 19 req | 0.96 MB, 16 | 0.96 MB, 16 | 0.85 MB, 19 |
+| 1 km², 1 column, `hazard` | 0.61 MB, 12 | 0.47 MB, 14 | 0.47 MB, 14 | 0.17 MB, 15 |
+| 25 km², all columns, `hazard` | 1.22 MB, 15 | 3.40 MB, 14 | 3.40 MB, 14 | 0.86 MB, 26 |
+| insight 1 km² (3 wide tables, 399 columns) | 7.24 MB, 43 | 26.85 MB, 56 | 26.85 MB, 56 | 18.88 MB, 380 |
+| roll-up 20 km, `hazard` | 4.20 MB, 38 | 12.70 MB, 24 | 8.73 MB, 22 | 4.03 MB, 53 |
+| roll-up 60 km, `hazard` | 25.89 MB, 158 | 45.63 MB, 44 | 36.00 MB, 38 | 24.76 MB, 152 |
+| roll-up 60 km, `people_yearly` 30 columns | 37.82 MB, 326 | 20.09 MB, 47 | 18.98 MB, 45 | 17.86 MB, 88 |
+| 50,000 v1 gids, 3 tables | 82.52 MB, 644 | 84.56 MB, 139 | 72.52 MB, 127 | 65.76 MB, 216 |
+| one cube period, 20 km, `demography_yearly` | 5.74 MB, 38 | 8.17 MB, 28 | 8.17 MB, 28 | 6.37 MB, 80 |
+
+What this means for a new table:
+
+- The range filter (on by default) helps every area that spans two partitions or several
+  blocks of one; 8, 32 and 128 ranges read the same bytes on these queries.
+- `page_index := true` brings the dense narrow `hazard` table back to p7 bytes for small areas
+  and roll-ups, but DuckDB 2.0.1 fetches the pages it needs one request each. On wide tables
+  (the 230-column insight read: 380 requests) it costs far more requests than it saves bytes,
+  so never there. On `hazard`, from a laptop to S3 ap-southeast-3 (bandwidth about 3 to 5 MB/s,
+  high latency; median of 3 cold runs) it was not faster: 1 km² 2.55 s vs 2.56 s, 20 km roll-up
+  4.40 s vs 4.99 s, 60 km roll-up 8.84 s vs 13.22 s. It stays opt-in and off; measure in-region
+  before turning it on for a narrow table.
+- Laptop timings of the range filter (same setting): 60 km `hazard` roll-up 13.26 s -> 8.84 s,
+  20 km 5.93 s -> 4.40 s, 60 km `people_yearly` 15.53 s -> 13.74 s; other queries unchanged
+  within noise. In-region times were not measured for 0.4.0.
+- The wide-table insight read stays the weak point of p5r128k: a 1 km² read still fetches one
+  131,072-row column chunk per column. A smaller row group for wide tables (`row_group_size :=
+  32768`, stored per table) cut it to 16.11 MB but makes footers about 3.5 times larger (people:
+  451 KB to 1,568 KB, poi: 337 KB to 1,208 KB), doubling 1 km² single-column reads (0.96 to 1.96
+  MB) and doubling requests of a 60 km roll-up; not the default.
+- Tried and not kept: DuckDB's `parquet_metadata_cache` (warm 1 km² and insight reads unchanged
+  within noise), smaller data pages (16 KB: fewer bytes than 64 KB but more requests on every
+  query).
+
+## 0.3.0: data-lake additions
+
+All opt-in: existing calls return the same rows on existing tables
+(`tests/test_compat_published.py`, 90 existing calls against the published 0.2.0 and the 0.1.0
+builds).
+
+| Addition | SQL | Docs |
+|---|---|---|
+| Period types `week` (ISO, `YYYY-Www`) and `quarter` (`YYYY-Qn`) | `period_type := 'week' \| 'quarter'`, labels in `period`, `period_from` / `period_to`, `time_rollup`, `period_valid` / `period_interval` / `period_relation` / `period_rollup` | [time-cube.md](docs/time-cube.md#periods) |
+| Valid time as columns | `write_cell_dataset(..., period_bounds := true)`: `period_start`, `period_end` (TIMESTAMP, UTC, end excluded) | [time-cube.md](docs/time-cube.md#valid-time-as-columns-period_bounds) |
+| Knowledge time | `write_cell_dataset(..., vintages := true [, vintage_date := DATE])`: `vintage_date`, `ingested_at`, `is_revision`; reads `vintage := 'latest' \| 'all'`, `vintage_as_of := DATE` | [time-cube.md](docs/time-cube.md#vintages-and-as-of-reads) |
+| Snapshot tags | `tag_cell_dataset`, `untag_cell_dataset`, `cell_dataset_snapshots`, `snapshot_tag :=` | [write-guide.md](docs/write-guide.md#snapshot-tags-iceberg) |
+| Governance on every dataset type, free properties | `owner`, `source_name`, `license`, `share_policy`, `refresh` (+ `quarterly`), `properties := '{"gsq.…": …}'` on `write_cell_dataset` and `update_cell_metadata`; `cell_dataset_info` columns `owner`, `source_name`, `license`, `share_policy`, `refresh`, `properties` (JSON), `period_bounds`, `vintages_kept` | [write-guide.md](docs/write-guide.md#governance-and-table-properties) |
+
+What 0.1.0 and 0.2.0 can do with tables that use them:
+
+| Written with | 0.1.0 / 0.2.0 |
+|---|---|
+| week or quarter cube | cannot read it (`unknown period_type`) |
+| `period_bounds := true` | reads the same rows (bounds as extra columns), except `time_rollup`, which then also groups by the bounds (one row per original period); append refused |
+| `vintages := true` | reads every vintage (no vintage is picked); validation fails; append refused |
+| tags | read the table as before; any write by them resets the refs (tags lost), their `expire_snapshots` expires tagged snapshots |
+| governance / `gsq.*` properties on 1.0, `refresh := 'quarterly'` on 1.1 | read and validate as before; their writes keep them |
+
+Storage cost of the time columns, measured on a production file (`people_yearly`, level 12, 233
+columns, 39,995 rows, 5 row groups, the Central Jakarta partition): the five columns
+(`period_start`, `period_end`, `vintage_date`, `ingested_at`, `is_revision`) add 5,058 bytes to a
+6,839,483-byte file (0.074 %): 1,426 bytes of column data (about 285 per row group) and about
+3.6 KB of footer. A 1 km² query (437 cells) reads one row group of 1,316,516 bytes, 287 bytes more.
+
+Other engines: the Iceberg metadata was checked with pyiceberg 0.12 (`tests/test_iceberg_engines.py`)
+and Iceberg Java 1.10 (the library behind Trino, Athena and Spark; table loaded by metadata pointer
+and scans planned): types and field ids, `refs` with tags, reads by tag, partition and metric
+pruning on `packed_id`, `period_start` and `vintage_date`, sort order, schema evolution by
+`alter_cell_dataset`. Fixed in 0.3.0: a DOUBLE column added by `alter_cell_dataset` had the default
+`0` (an integer), which Iceberg Java refuses (the whole table did not load); it is now `0.0`, and
+any later write, metadata update or tag rewrites older schemas the same way.
+
 ## Limits
 
 - Iceberg tables have no catalog: a commit refuses to land if another writer moved the
@@ -387,6 +535,14 @@ version hint, so `iceberg_scan('<table dir>')` also sees the newest snapshot.
   separate (`tests/test_multi_db.py`); those connections keep the database open until
   the process ends.
 - The Wasm build has no native S3 client (writing is for the backend).
+- Iceberg: an upsert lists the files it keeps from rewritten manifests again as added files, and
+  overwrites and upserts do not write `DELETED` manifest entries for the files they replace; the
+  current snapshot reads the same everywhere, but incremental readers (changes between snapshots)
+  see those files as new. A column added by `alter_cell_dataset` carries an `initial-default`, a
+  format v3 feature in a v2 table: pyiceberg, DuckDB and Iceberg Java 1.10 load and plan it, but
+  Iceberg Java's format check (`Schema.checkCompatibility`) rejects a non-null default before v3,
+  so an engine that commits through Iceberg Java (Athena or Trino writing to the table) would
+  likely be refused (not tested).
 
 ## Tests
 
@@ -394,9 +550,15 @@ version hint, so `iceberg_scan('<table dir>')` also sees the newest snapshot.
 tests/wasm/run.sh                                       # DuckDB-Wasm in headless Chromium vs native
 ./build.sh
 tests/run_versions.sh                                   # spec 2.0 vectors on DuckDB 1.4.0 ... 2.0.0
-TESTS="tests/test_vectors.py tests/test_datasets.py tests/test_iceberg_planned.py tests/test_fill_nulls.py tests/test_docs_examples.py tests/test_multi_db.py tests/test_detect.py" tests/run_versions.sh
+TESTS="tests/test_vectors.py tests/test_datasets.py tests/test_iceberg_planned.py tests/test_fill_nulls.py tests/test_docs_examples.py tests/test_multi_db.py tests/test_detect.py tests/test_serving.py" tests/run_versions.sh
+make test_versions                                      # every suite of the list, including the 0.3.0 tests:
+# test_period_types, test_period_bounds, test_vintages, test_snapshot_tags, test_governance, test_layout (0.4.0)
+# against another build (e.g. the published one for the same DuckDB version): existing calls give the same rows
+python tests/test_compat_published.py build/linux_amd64/geosquare_v2.duckdb_extension <other>/geosquare_v2.duckdb_extension
+python tests/test_layout.py build/linux_amd64/geosquare_v2.duckdb_extension <other>/geosquare_v2.duckdb_extension   # layout, with reads by the other build
 python tests/test_metadata.py build/linux_amd64/geosquare_v2.duckdb_extension   # needs pyiceberg, geosquare_v2
 python tests/test_iceberg_metrics.py build/linux_amd64/geosquare_v2.duckdb_extension   # needs pyiceberg
+python tests/test_iceberg_engines.py build/linux_amd64/geosquare_v2.duckdb_extension   # needs pyiceberg[pyarrow]
 # needs geosquare_v2, shapely, pyiceberg:
 python tests/test_polyfill_oracle.py build/linux_amd64/geosquare_v2.duckdb_extension ../geosquare-v2
 python tests/test_oracles.py build/linux_amd64/geosquare_v2.duckdb_extension ../geosquare-v2 [pyiceberg table dir]
@@ -422,12 +584,49 @@ Time cube (`cell_time_values`, satu baris per sel dan periode) untuk ketiga layo
 dengan `period_type`, baca dengan `period`, `period_from` / `period_to` dan `time_rollup`;
 Iceberg dan partitioned hanya membaca file yang periodenya masuk rentang. Lihat
 [docs/time-cube.md](docs/time-cube.md).
+Compact set (`cell_compact_set`), rollup kelas `majority_weighted`, agregasi fitur geometri ke
+sel menurut semantics, batas negara operasional (COVERS_POINT, CENTROID_COVERED, INTERSECTS,
+MIN_COVERAGE), Crosswalk 1.0, `time_values` untuk query apa pun, dan compact extent manifest
+1.1 ada di [docs/sets-boundaries-crosswalks.md](docs/sets-boundaries-crosswalks.md); semuanya
+dicocokkan sel per sel dengan rujukan Python oleh `tests/test_parity_oracles.py`.
 Skrip siap pakai untuk backend Node, frontend (DuckDB-Wasm) dan Python ada di
 [examples/](examples/README.md).
 Beberapa nama fungsi berbeda dari binding Python/Wasm karena bentrok dengan DuckDB (`encode` → `canonical_to_gid`,
 `decode` → `gid_to_canonical`, `unpack` → `packed_to_gid` / `unpack_int64`, `version` → `geosquare_engine_version`);
 daftarnya di bagian "Names compared with the Python and Wasm bindings".
 Batasan dan cara uji ada di bagian Limits dan Tests di atas.
+
+### 0.4.1
+
+Beberapa dataset dalam satu `query_cell_dataset([...])` tanpa parameter periode kini digabung per
+sel saja: setiap time cube membaca periode terbarunya sendiri (atau `default_period` yang
+disimpan), hasilnya satu baris per sel, periode tiap cube di kolom `<tabel>__period`
+(`time_join := 'latest'`, default bila tidak ada `period`, `period_from`, `period_to`,
+`time_rollup`). Dengan parameter periode perilakunya sama seperti 0.4.0 (`'exact'`); perilaku lama
+tanpa periode tetap bisa dengan `time_join := 'exact'`.
+
+### 0.4.0
+
+Tabel baru memakai layout "p5r128k": level partisi 5 (100 km; untuk dataset level 5 atau lebih
+kasar: `level - 1`) dan 131.072 baris per row group. Tabel lama
+mempertahankan layoutnya saat append, upsert, overwrite dan compaction (ukuran row group disimpan
+di `dataset_info.row_group_size`; 8192 untuk tabel dari sebelum 0.4.0). Ubah layout dengan
+`compact_cell_dataset(path, partition_level := ..., row_group_size := ..., target := ...)`: di
+tempat atau ke lokasi baru, semua metadata (termasuk aturan roll-up tersimpan) ikut.
+`page_index := true` (DuckDB 2.0.1+) untuk tabel sempit seperti `hazard`. Pembacaan memfilter
+`packed_id` dengan sampai 32 rentang. Build 0.3.0 membaca tabel 0.4.0 dengan baris yang sama.
+Lihat bagian "0.4.0" di atas.
+
+### 0.3.0
+
+Tipe periode baru `week` (minggu ISO, `YYYY-Www`) dan `quarter` (`YYYY-Qn`); kolom waktu berlaku
+`period_start` / `period_end` (`period_bounds := true`); vintage dengan `vintage_date`,
+`ingested_at`, `is_revision` (`vintages := true`) dan pembacaan as-of (`vintage_as_of := DATE`);
+tag snapshot Iceberg (`tag_cell_dataset`, `untag_cell_dataset`, `cell_dataset_snapshots`,
+`snapshot_tag :=`); governance (`owner`, `source_name`, `license`, `share_policy`, `refresh`)
+untuk semua jenis dataset dan properti bebas `gsq.*`. Semuanya opsional: panggilan lama memberi
+baris yang sama. Build 0.1.0 / 0.2.0 tidak bisa membaca cube week/quarter, tidak memilih vintage,
+dan menghapus tag bila menulis ke tabel bertag. Lihat bagian "0.3.0" di atas.
 
 ### expire_snapshots: default retain_last sekarang 2
 

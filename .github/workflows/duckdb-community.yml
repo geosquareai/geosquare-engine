@@ -1,0 +1,41 @@
+name: DuckDB community build (dry run)
+
+# Builds geosquare_v2 exactly the way duckdb/community-extensions does: the reusable
+# extension-ci-tools distribution workflow, run from bindings/duckdb (repo.build_directory
+# in bindings/duckdb/community/description.yml). Green here means a descriptor pointing at
+# this commit should build there too. Also called by duckdb-release.yml before it opens the
+# community-extensions pull request.
+#
+# Keep duckdb_version / ci_tools_version in step with DUCKDB_LATEST_STABLE in
+# duckdb/community-extensions (.github/workflows/build.yml) and with the
+# bindings/duckdb/extension-ci-tools submodule branch.
+
+on:
+  pull_request:
+    paths:
+      - "bindings/duckdb/**"
+      - "core/**"
+      - ".github/workflows/duckdb-community.yml"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: duckdb-community-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  distribution:
+    name: Community build
+    uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@v2.0-cyanoptera
+    with:
+      duckdb_version: v2.0.1
+      ci_tools_version: v2.0-cyanoptera
+      extension_name: geosquare_v2
+      build_directory: bindings/duckdb
+      extra_toolchains: rust;python3
+      # Same list as extension.excluded_platforms in community/description.yml.
+      # Wasm needs Rust nightly + rust-src (std rebuilt); it ships from our own repository.
+      exclude_archs: "wasm_mvp;wasm_eh;wasm_threads"

@@ -42,12 +42,16 @@ The parameters that only manifest 1.1 records:
 | `manifest_version` | 1.0 (or the version of the dataset being replaced) | `'1.0'`, `'1.1'` |
 | `owner`, `source_name`, `license` | null | any text |
 | `share_policy` | `internal` | `internal`, `k_anon_only`, `public` |
-| `refresh` | `once` | `once`, `daily`, `weekly`, `monthly`, `yearly`, `irregular` |
+| `refresh` | `once` | `once`, `daily`, `weekly`, `monthly`, `quarterly`, `yearly`, `irregular` (`quarterly` since 0.3.0) |
 | `derived_from` | empty list | a JSON list of text, or comma-separated text |
 | `space_aggregation` | see the rules below | one word for every column, or `{column: rule}` |
 | `space_weight` | null | `area`, or the name of a COUNT or TOTAL column, or `{column: name}` |
 
-`title` and the other descriptive parameters work the same as in 1.0.
+`title` and the other descriptive parameters work the same as in 1.0. Since 0.3.0 a manifest 1.0
+dataset or time cube also stores `owner`, `source_name`, `license`, `share_policy` and `refresh`,
+in `dataset_info.governance` (given values only, no defaults), and `update_cell_metadata` changes
+them on every dataset type except manifest 1.1 folders (their Parquet files embed the manifest);
+see [write-guide.md](write-guide.md#governance-and-table-properties).
 
 ## Check a 1.1 dataset
 
