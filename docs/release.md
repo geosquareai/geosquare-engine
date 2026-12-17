@@ -108,3 +108,34 @@ npm trusted publishing works only for a package that already exists. So the firs
 5. Check it: `npm view geosquare-engine version`.
 
 The npm version does not have to match the Python version.
+
+---
+
+# Release the QGIS plugin
+
+The plugin lives in `plugins/qgis/`. It is published on [plugins.qgis.org](https://plugins.qgis.org/). There is no workflow. You upload a zip by hand.
+
+## Steps
+
+1. Create a branch. Set the new `version` in `plugins/qgis/metadata.txt`. Add a line to `changelog`.
+2. Open a pull request and merge it.
+3. Build the zip from the merge commit:
+
+   ```zsh
+   ./plugins/qgis/package.sh
+   ```
+
+   It writes `dist/geosquare_e14-<version>.zip`. The folder inside the zip is `geosquare_e14`.
+4. Test it in QGIS 4.0 or newer: **Plugins > Manage and Install Plugins > Install from ZIP**.
+5. Log in to [plugins.qgis.org](https://plugins.qgis.org/) with your OSGeo ID. Choose **Upload a plugin** and pick the zip.
+6. The first upload waits for a QGIS reviewer. Later versions of an approved plugin go live right away.
+
+## Users still need the Python package
+
+The plugin does not ship the engine. Users install it once into QGIS's own Python:
+
+```zsh
+/Applications/QGIS.app/Contents/MacOS/bin/python3 -m pip install geosquare-engine
+```
+
+If it is missing, the plugin shows this command instead of crashing.

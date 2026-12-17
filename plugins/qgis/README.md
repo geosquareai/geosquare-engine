@@ -1,8 +1,9 @@
 # GeoSquare E14 QGIS plugin v1
 
-This internal-analysis plugin turns a GeoSquare V2 GID column into an in-memory
-polygon layer and rolls numeric attributes up to an ancestor level. It writes no
-files and makes no network calls. v1 does not implement k-anonymity. Its output stays internal.
+This plugin turns a GeoSquare V2 GID column into an in-memory polygon layer and
+rolls numeric attributes up to an ancestor level. It writes no files and makes no
+network calls. v1 does not implement k-anonymity, so check small counts before
+you share any output.
 
 ## Actions
 
@@ -48,7 +49,16 @@ Do not bundle Rust or Python binaries in this plugin.
 
 ## Install the plugin
 
-Copy the contents of this directory to a QGIS Python plugin directory with a
+From the QGIS plugin site: **Plugins > Manage and Install Plugins > All**, search
+for **GeoSquare E14**, and install. It is marked experimental, so first tick
+**Show also experimental plugins** in **Settings**.
+
+From a zip: run `./plugins/qgis/package.sh`, then use **Install from ZIP**.
+
+If the engine package is missing, the plugin shows the install command instead
+of failing.
+
+By hand: copy the contents of this directory to a QGIS Python plugin directory with a
 non-conflicting package name such as `geosquare_e14`, then enable **GeoSquare
 E14** in **Plugins > Manage and Install Plugins > Installed**:
 
@@ -66,11 +76,14 @@ not open the QGIS GUI in automated tests.
 
 # Bahasa Indonesia
 
-Plugin ini untuk analisis internal. Plugin membuat layer polygon WGS84 di memori
-dari kolom GID, lalu menjumlahkan kolom numerik ke level induk. Plugin tidak
-menulis file, tidak mengakses jaringan, dan belum menerapkan k-anonimitas.
+Plugin ini membuat layer polygon WGS84 di memori dari kolom GID, lalu
+menjumlahkan kolom numerik ke level induk. Plugin tidak menulis file, tidak
+mengakses jaringan, dan belum menerapkan k-anonimitas. Cek angka kecil sebelum
+hasilnya dibagikan.
 Pertanyaan k-anonimitas masih terbuka di `plan/10-status-fase4.md`.
 
 Paket Python `geosquare-engine` harus dipasang di Python milik QGIS, bukan hanya
 di virtual environment lain. Instal paketnya, salin folder plugin ke folder
-plugin QGIS, lalu aktifkan **GeoSquare E14** dari menu plugin QGIS.
+plugin QGIS, lalu aktifkan **GeoSquare E14** dari menu plugin QGIS. Bisa juga
+cari **GeoSquare E14** di **Plugins > Manage and Install Plugins** (centang
+**Show also experimental plugins** dulu).
