@@ -49,3 +49,62 @@ Version 0.2.0 requires Python 3.11 or newer. Older Python versions cannot instal
 
 - A failed build does not publish. Fix the cause, then tag a new version.
 - A version that is already on PyPI cannot be replaced. Publish the next version.
+
+---
+
+# Release the npm package
+
+The npm package is `geosquare-engine` on npm. It is built from `bindings/wasm/`. The release workflow is `.github/workflows/wasm-release.yml`.
+
+npm also keeps versions forever. You can unpublish only in the first 72 hours, and you can never reuse that version number.
+
+## First release (once, by hand)
+
+npm trusted publishing works only for a package that already exists. So the first version goes up from a laptop.
+
+1. Merge the pull request that holds the release.
+2. Check out the merge commit on `main`.
+3. Log in and build:
+
+   ```zsh
+   npm login
+   cd bindings/wasm
+   npm run build
+   npm install --no-audit --no-fund
+   npm test
+   npm pack --dry-run
+   ```
+
+4. Publish. npm asks for your 2FA code:
+
+   ```zsh
+   npm publish --access public
+   ```
+
+5. Check it: `npm view geosquare-engine version`.
+
+## Turn on trusted publishing (once)
+
+1. Open the package on npmjs.com. Go to **Settings**, then **Trusted Publisher**.
+2. Choose **GitHub Actions**. Fill in:
+   - Organization or user: `geosquareai`
+   - Repository: `geosquare-engine`
+   - Workflow filename: `wasm-release.yml`
+   - Environment: `npm`
+3. Save. Then, in **Publishing access**, choose to require 2FA and disallow tokens.
+
+## Later releases
+
+1. Create a branch. Set the new version in `bindings/wasm/package.json`.
+2. Open a pull request and merge it.
+3. Tag the merge commit and push only the tag:
+
+   ```zsh
+   git tag -a wasm-v0.1.1 <merge-commit-sha> -m "geosquare-engine npm 0.1.1"
+   git push origin refs/tags/wasm-v0.1.1
+   ```
+
+4. The workflow checks that the tag matches `package.json`, builds, tests, and publishes with provenance.
+5. Check it: `npm view geosquare-engine version`.
+
+The npm version does not have to match the Python version.
