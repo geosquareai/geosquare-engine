@@ -6,6 +6,10 @@ updates:
     schedule: { interval: weekly, day: monday }
     target-branch: main
     groups: { actions: { patterns: ["*"] } }
+    # The ref in workflows encodes the Rust version (for example @1.94.0).
+    # Bumps to it need a human choice, so Dependabot skips this action.
+    ignore:
+      - dependency-name: "dtolnay/rust-toolchain"
   - package-ecosystem: cargo
     directories: ["/core", "/bindings/*"]
     schedule: { interval: weekly, day: monday }
