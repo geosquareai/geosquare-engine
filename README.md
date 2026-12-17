@@ -46,7 +46,13 @@ Start DuckDB with `duckdb -unsigned` for a local build. Linux users can also ins
 
 ### Browser and npm
 
-The npm package is not published yet. Build the WebAssembly package from this repo:
+Install it from npm:
+
+```zsh
+npm install geosquare-engine
+```
+
+Or build the WebAssembly package from this repo:
 
 ```zsh
 cargo install wasm-bindgen-cli --version 0.2.130 --locked   # once
