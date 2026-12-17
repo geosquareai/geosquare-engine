@@ -405,14 +405,19 @@ fn time_manifest_check(m: &Json) -> (bool, String) {
     use crate::timecube::{parse_label, Grain};
     let s = |k: &str| m.get(k).and_then(Json::as_str);
     let mut bad = Vec::new();
-    match Grain::new(s("period_type").unwrap_or(""), m.get("bucket_hours").and_then(Json::as_i64)) {
+    match Grain::new(
+        s("period_type").unwrap_or(""),
+        m.get("bucket_hours").and_then(Json::as_i64),
+    ) {
         Err(e) => bad.push(e.to_string()),
         Ok(g) => match (
             parse_label(s("period_start").unwrap_or(""), &g),
             parse_label(s("period_end").unwrap_or(""), &g),
         ) {
             (Ok(a), Ok(b)) if a < b => {}
-            (Ok(_), Ok(_)) => bad.push("period_start must be before period_end (half-open, not empty)".into()),
+            (Ok(_), Ok(_)) => {
+                bad.push("period_start must be before period_end (half-open, not empty)".into())
+            }
             (a, b) => bad.extend(a.err().into_iter().chain(b.err()).map(|e| e.to_string())),
         },
     }
@@ -437,7 +442,10 @@ fn time_manifest_check(m: &Json) -> (bool, String) {
         bad.push("period is reserved and cannot be a value field".into());
     }
     if bad.is_empty() {
-        (true, "period type, range, timezone, identity and sort order are valid".into())
+        (
+            true,
+            "period type, range, timezone, identity and sort order are valid".into(),
+        )
     } else {
         (false, bad.join("; "))
     }

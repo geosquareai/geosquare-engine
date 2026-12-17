@@ -1175,13 +1175,11 @@ impl VScalar for LonLatToV1Gid {
 
 // ---------- time cube periods (cell_time_values) ----------
 
+/// (label, period_type, bucket) columns read by `period_args`.
+type PeriodArgs = (Vec<Option<String>>, Vec<Option<String>>, Vec<Option<i32>>);
+
 /// (label, period_type, bucket) columns starting at `col`; bucket only when `with_bucket`.
-fn period_args(
-    input: &DataChunkHandle,
-    col: usize,
-    with_bucket: bool,
-    n: usize,
-) -> (Vec<Option<String>>, Vec<Option<String>>, Vec<Option<i32>>) {
+fn period_args(input: &DataChunkHandle, col: usize, with_bucket: bool, n: usize) -> PeriodArgs {
     let labels = strings(input, col, n);
     let types = strings(input, col + 1, n);
     let buckets = if with_bucket {

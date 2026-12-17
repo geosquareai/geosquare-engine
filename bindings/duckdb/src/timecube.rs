@@ -282,7 +282,10 @@ fn rank(g: &Grain) -> u32 {
 /// Whether every period of `fine` lies inside exactly one period of `coarse`.
 pub fn nests(fine: &Grain, coarse: &Grain) -> bool {
     match (fine.kind, coarse.kind) {
-        (Kind::Hour, Kind::Hour) => coarse.bucket.unwrap_or(1) % fine.bucket.unwrap_or(1) == 0,
+        (Kind::Hour, Kind::Hour) => coarse
+            .bucket
+            .unwrap_or(1)
+            .is_multiple_of(fine.bucket.unwrap_or(1)),
         _ => rank(fine) <= rank(coarse),
     }
 }
