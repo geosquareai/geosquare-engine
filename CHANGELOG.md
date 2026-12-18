@@ -2,6 +2,10 @@
 
 ## 0.4.2 (DuckDB extension `geosquare_v2`)
 
+Published 2026-12-18 to `https://geosquare-static.s3.ap-southeast-3.amazonaws.com/geosquare-v2`
+(DuckDB 1.4.0 to 2.0.1, all native and Wasm platforms; built by the release workflow, staged first at
+`geosquare-v2-staging/0.4.2`; the 0.4.1 files are kept at `geosquare-v2-staging/0.4.1`).
+
 ### Fixed
 
 - DuckDB 1.4.1 and newer: a database that loaded the extension is now freed after its last
