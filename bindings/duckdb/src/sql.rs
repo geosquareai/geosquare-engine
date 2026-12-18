@@ -9,7 +9,9 @@
 //! `LOAD`) and kept in a small pool; a handle saved for later use is not valid. Each
 //! database that loads the extension gets its own pool, carried by the functions
 //! registered in that database and made current on the thread while they run, so a
-//! process with several databases runs inner queries in the right one.
+//! process with several databases runs inner queries in the right one. The pool closes
+//! its connections once no other connection to the database is open
+//! (`close_when_unused`), so the database can shut down.
 
 use duckdb::ffi::*;
 use std::{
@@ -32,9 +34,51 @@ pub type ActionFn = Box<dyn FnOnce() -> Result<TextRows, E> + Send>;
 
 pub struct Pool {
     conns: Vec<(duckdb_connection, AtomicBool)>,
+    /// Set once the connections are closed (see `close_when_unused`).
+    closed: AtomicBool,
 }
 unsafe impl Send for Pool {}
 unsafe impl Sync for Pool {}
+
+impl Pool {
+    /// Close every connection when none is leased; false (nothing closed) when one is in use.
+    /// A closed pool keeps every connection marked busy, so `lease` never hands one out again.
+    fn close_idle(&self) -> bool {
+        let mut taken = 0;
+        for (_, busy) in &self.conns {
+            if busy
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                break;
+            }
+            taken += 1;
+        }
+        if taken < self.conns.len() {
+            for (_, busy) in &self.conns[..taken] {
+                busy.store(false, Ordering::Release);
+            }
+            return false;
+        }
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            for (c, _) in &self.conns {
+                let mut c = *c;
+                unsafe { duckdb_disconnect(&mut c) };
+            }
+        }
+        true
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        if !*self.closed.get_mut() {
+            for (c, _) in &mut self.conns {
+                unsafe { duckdb_disconnect(c) };
+            }
+        }
+    }
+}
 
 thread_local! {
     /// The pool of the database whose function is running on this thread.
@@ -186,7 +230,89 @@ pub unsafe fn init_pool(db: duckdb_database, n: usize) -> Result<Arc<Pool>, E> {
         }
         conns.push((c, AtomicBool::new(false)));
     }
-    Ok(Arc::new(Pool { conns }))
+    Ok(Arc::new(Pool {
+        conns,
+        closed: AtomicBool::new(false),
+    }))
+}
+
+/// `GEOSQUARE_V2_KEEP_CONNECTIONS=1` (before LOAD): keep the internal connections, and so the
+/// database, until the process ends (the behaviour before 0.4.2).
+fn keep_connections() -> bool {
+    std::env::var("GEOSQUARE_V2_KEEP_CONNECTIONS")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+}
+
+/// Seconds between checks for a database nobody uses any more.
+const UNUSED_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
+/// Checks in a row that must find no other connection before the pool closes.
+const UNUSED_CHECKS: u32 = 2;
+
+struct Conn(duckdb_connection);
+unsafe impl Send for Conn {}
+
+/// Close the pool's connections once the database has no other connection open.
+///
+/// Each internal connection holds the database, and the functions registered in the database
+/// hold the pool, so without this a database that loaded the extension is never freed: closing
+/// every connection of the program leaves its data, buffer memory and threads alive until the
+/// process ends. A thread per database checks `duckdb_connection_count()` every second on a
+/// connection of its own; when only the pool and that connection are left on two checks in a
+/// row and no internal connection is in use, it closes them all and the database shuts down.
+/// A program that keeps a database handle with no connection open (C API, Node) and connects
+/// again later gets an error from the dataset functions; it keeps a connection open, or sets
+/// `GEOSQUARE_V2_KEEP_CONNECTIONS=1`. The pool stays where this cannot be checked: DuckDB 1.4.0
+/// (no `duckdb_connection_count()`, added in 1.4.1) and DuckDB-Wasm (no threads).
+pub unsafe fn close_when_unused(db: duckdb_database, pool: &Arc<Pool>) {
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (db, pool);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        if keep_connections() {
+            return;
+        }
+        let mut w: duckdb_connection = std::ptr::null_mut();
+        if unsafe { duckdb_connect(db, &mut w) } != duckdb_state_DuckDBSuccess {
+            return;
+        }
+        let watch = Conn(w);
+        let pool = pool.clone();
+        let own = pool.conns.len() as i64 + 1;
+        let spawned = std::thread::Builder::new()
+            .name("geosquare_v2-pool".into())
+            .spawn(move || {
+                let mut w = watch;
+                let mut unused = 0;
+                loop {
+                    std::thread::sleep(UNUSED_CHECK);
+                    let n = match query_text(w.0, "SELECT * FROM duckdb_connection_count()") {
+                        // DuckDB 1.4.0 has no duckdb_connection_count(): keep the pool.
+                        Err(e) if e.to_string().contains("duckdb_connection_count") => {
+                            unsafe { duckdb_disconnect(&mut w.0) };
+                            return;
+                        }
+                        r => r
+                            .ok()
+                            .and_then(|r| r.into_iter().next()?.into_iter().next().flatten())
+                            .and_then(|v| v.parse::<i64>().ok()),
+                    };
+                    unused = match n {
+                        Some(n) if n <= own => unused + 1,
+                        _ => 0,
+                    };
+                    if unused >= UNUSED_CHECKS && pool.close_idle() {
+                        // The last connection to go: the database shuts down here.
+                        unsafe { duckdb_disconnect(&mut w.0) };
+                        return;
+                    }
+                }
+            });
+        if spawned.is_err() {
+            unsafe { duckdb_disconnect(&mut w) };
+        }
+    }
 }
 
 /// The pool of the database whose function is running on this thread.
@@ -351,6 +477,14 @@ pub fn lease() -> Result<Lease, E> {
     let pool = CURRENT.with(|c| c.borrow().clone()).ok_or(
         "geosquare_v2: no internal connections for this database (was the extension loaded?)",
     )?;
+    if pool.closed.load(Ordering::Acquire) {
+        return Err(
+            "geosquare_v2: the internal connections of this database were closed when its \
+                    last connection closed; keep a connection open, or set \
+                    GEOSQUARE_V2_KEEP_CONNECTIONS=1 before LOAD"
+                .into(),
+        );
+    }
     for (i, (_, busy)) in pool.conns.iter().enumerate() {
         if busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -380,10 +514,14 @@ unsafe fn take_cstr(p: *const std::os::raw::c_char) -> String {
 
 /// Run `sql` and return every value as text (NULL as None). For small metadata queries.
 pub fn query_text_on(lease: &Lease, sql: &str) -> Result<Vec<Vec<Option<String>>>, E> {
+    query_text(lease.conn(), sql)
+}
+
+fn query_text(con: duckdb_connection, sql: &str) -> Result<Vec<Vec<Option<String>>>, E> {
     let csql = CString::new(sql)?;
     unsafe {
         let mut res: duckdb_result = std::mem::zeroed();
-        if duckdb_query(lease.conn(), csql.as_ptr(), &mut res) != duckdb_state_DuckDBSuccess {
+        if duckdb_query(con, csql.as_ptr(), &mut res) != duckdb_state_DuckDBSuccess {
             let e = take_cstr(duckdb_result_error(&mut res));
             duckdb_destroy_result(&mut res);
             return Err(e.into());

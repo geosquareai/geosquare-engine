@@ -152,7 +152,7 @@ jobs:
           else
             VERSIONS=$(echo "$DUCKDB_VERSIONS" | tr ',' ' ' | sed 's/v//g')
           fi
-          DUCKDB_VERSIONS="$VERSIONS" TESTS="tests/test_vectors.py tests/test_registry.py tests/test_datasets.py tests/test_iceberg_planned.py tests/test_fill_nulls.py tests/test_docs_examples.py tests/test_multi_db.py tests/test_detect.py" tests/run_versions.sh
+          DUCKDB_VERSIONS="$VERSIONS" TESTS="tests/test_vectors.py tests/test_registry.py tests/test_datasets.py tests/test_iceberg_planned.py tests/test_fill_nulls.py tests/test_docs_examples.py tests/test_multi_db.py tests/test_pool_release.py tests/test_detect.py" tests/run_versions.sh
       - name: DuckDB-Wasm in headless Chromium
         run: |
           python -m pip install -q duckdb==2.0.0
