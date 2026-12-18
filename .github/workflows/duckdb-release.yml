@@ -65,8 +65,11 @@ jobs:
       - name: Build
         env:
           DUCKDB_PLATFORM: ${{ matrix.platform }}
-          CARGO_BUILD_TARGET: ${{ matrix.target || '' }}
+          TARGET: ${{ matrix.target || '' }}
+        # An empty CARGO_BUILD_TARGET is an error in cargo ("target was empty"): set it only for
+        # cross builds.
         run: |
+          if [ -n "$TARGET" ]; then export CARGO_BUILD_TARGET="$TARGET"; fi
           ./build.sh
           mkdir -p dist/${{ matrix.platform }}
           cp build/${{ matrix.platform }}/geosquare_v2.duckdb_extension dist/${{ matrix.platform }}/
