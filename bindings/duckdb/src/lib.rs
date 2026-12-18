@@ -44,6 +44,7 @@ const MIN_CAPI: &str = "v1.2.0";
 /// Internal connections for dataset functions: one per concurrent dataset scan/write.
 /// They must be opened during LOAD (the loader's database handle is not valid later),
 /// so the size is fixed per process. Override with GEOSQUARE_V2_CONNECTIONS (1..=1024).
+/// They are closed once the database has no other connection (`sql::close_when_unused`).
 const DEFAULT_POOL_SIZE: usize = 32;
 
 fn pool_size() -> usize {
@@ -74,6 +75,7 @@ unsafe fn init(
         con.register_table_function::<tables::LineToCells>("line_to_cells")?;
         let pool = register_dataset_functions(db)?;
         con.register_table_function_with_extra_info::<raster::ReadRaster, _>("read_raster", &pool)?;
+        sql::close_when_unused(db, &pool);
         Ok(true)
     }
 }

@@ -532,8 +532,14 @@ any later write, metadata update or tag rewrites older schemas the same way.
 - Dataset scans and writes run on internal connections opened at LOAD: 32 by default,
   `GEOSQUARE_V2_CONNECTIONS` (1 to 1024) before LOAD changes it. Each database that loads
   the extension gets its own connections, so several databases in one process stay
-  separate (`tests/test_multi_db.py`); those connections keep the database open until
-  the process ends.
+  separate (`tests/test_multi_db.py`). Since 0.4.2 they close a second or two after the
+  database's last other connection closes, and the database shuts down with them
+  (`tests/test_pool_release.py`); before, they kept the database, its memory and its threads
+  until the process ended. A program that keeps a database handle with no connection open (C
+  API, Node) and connects again later gets an error from the dataset functions: keep one
+  connection open, or set `GEOSQUARE_V2_KEEP_CONNECTIONS=1` before LOAD (the old behaviour).
+  DuckDB 1.4.0 (no `duckdb_connection_count()`, added in 1.4.1) and DuckDB-Wasm (no threads) keep
+  them as before.
 - The Wasm build has no native S3 client (writing is for the backend).
 - Iceberg: an upsert lists the files it keeps from rewritten manifests again as added files, and
   overwrites and upserts do not write `DELETED` manifest entries for the files they replace; the
@@ -551,6 +557,7 @@ tests/wasm/run.sh                                       # DuckDB-Wasm in headles
 ./build.sh
 tests/run_versions.sh                                   # spec 2.0 vectors on DuckDB 1.4.0 ... 2.0.0
 TESTS="tests/test_vectors.py tests/test_datasets.py tests/test_iceberg_planned.py tests/test_fill_nulls.py tests/test_docs_examples.py tests/test_multi_db.py tests/test_detect.py tests/test_serving.py" tests/run_versions.sh
+python tests/test_pool_release.py build/linux_amd64/geosquare_v2.duckdb_extension   # databases shut down after their last connection (0.4.2)
 make test_versions                                      # every suite of the list, including the 0.3.0 tests:
 # test_period_types, test_period_bounds, test_vintages, test_snapshot_tags, test_governance, test_layout (0.4.0)
 # against another build (e.g. the published one for the same DuckDB version): existing calls give the same rows
@@ -595,6 +602,17 @@ Beberapa nama fungsi berbeda dari binding Python/Wasm karena bentrok dengan Duck
 `decode` → `gid_to_canonical`, `unpack` → `packed_to_gid` / `unpack_int64`, `version` → `geosquare_engine_version`);
 daftarnya di bagian "Names compared with the Python and Wasm bindings".
 Batasan dan cara uji ada di bagian Limits dan Tests di atas.
+
+### 0.4.2
+
+Database yang memuat ekstensi kini ditutup setelah koneksi terakhirnya ditutup. Sebelumnya
+koneksi internal (dibuka saat LOAD) menahan database sampai proses selesai, jadi setiap
+connect / LOAD / close meninggalkan data, memori dan thread-nya (program yang membuka database
+per kota menumpuk memori sampai kehabisan). Sekarang koneksi internal ditutup satu-dua detik
+setelah tidak ada koneksi lain. Program yang menyimpan handle database tanpa koneksi terbuka lalu
+konek lagi nanti (C API, Node) mendapat error: biarkan satu koneksi terbuka, atau set
+`GEOSQUARE_V2_KEEP_CONNECTIONS=1` sebelum LOAD (perilaku lama). DuckDB 1.4.0 dan DuckDB-Wasm tetap
+seperti dulu (perbaikan ini butuh DuckDB 1.4.1+). Hasil query tidak berubah.
 
 ### 0.4.1
 
