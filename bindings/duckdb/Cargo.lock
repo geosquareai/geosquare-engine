@@ -874,7 +874,7 @@ version = "0.3.0"
 
 [[package]]
 name = "geosquare-duckdb"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "base64",
  "duckdb",

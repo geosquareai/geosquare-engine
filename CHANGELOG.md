@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.2 (DuckDB extension `geosquare_v2`)
+
+### Fixed
+
+- DuckDB 1.4.1 and newer: a database that loaded the extension is now freed after its last
+  connection closes. The
+  internal connections opened at `LOAD` (32 by default) each held the database, and the
+  functions registered in the database held those connections, so nothing ever closed it:
+  every connect / `LOAD` / close left the database's data, buffer memory and threads alive until
+  the process ended (about 19 threads per database on a 4-vCPU machine; a process that opened a
+  database per area ran out of memory). A thread per database now checks
+  `duckdb_connection_count()` every second and closes the internal connections once only they
+  are left on two checks in a row and none is in use; the database then shuts down (a file
+  database is checkpointed and can be opened again with another configuration).
+- A program that keeps a database handle with no connection open (C API, Node) and connects
+  again later gets an error from the dataset functions. Keep a connection open, or set
+  `GEOSQUARE_V2_KEEP_CONNECTIONS=1` before `LOAD` for the old behaviour. DuckDB 1.4.0 (no
+  `duckdb_connection_count()`, added in 1.4.1) and DuckDB-Wasm (no threads) keep the connections
+  as before. Query results are unchanged.
+
 ## 0.4.1 (DuckDB extension `geosquare_v2`)
 
 Published 2026-12-02 to `https://geosquare-static.s3.ap-southeast-3.amazonaws.com/geosquare-v2`
